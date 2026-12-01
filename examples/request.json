@@ -1,0 +1,6 @@
+{
+  "code": "import sys\nprint(sum(map(int, sys.stdin.read().split())))",
+  "stdin": "10 20 12\n",
+  "timeout_ms": 3000,
+  "memory_mib": 256
+}

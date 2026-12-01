@@ -1,0 +1,41 @@
+name: Rust and Docker CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo test --all-targets
+      - run: cargo clippy --all-targets
+      - run: cargo build --release
+  docker:
+    strategy:
+      fail-fast: false
+      matrix:
+        control: [api, cli]
+    env:
+      RYU_DOCKER_CONTROL: ${{ matrix.control }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: docker pull python:3.11-slim
+      - run: cargo test --test docker_execution -- --ignored --test-threads=1
+      - name: Report leftover execution containers
+        if: always()
+        run: |
+          docker ps -a --filter label=ryu.managed=true
+          test -z "$(docker ps -aq --filter label=ryu.managed=true)"
