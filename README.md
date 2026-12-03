@@ -401,7 +401,7 @@ separately, then reports a sustained concurrent run that includes pool
 refill waits. Compare both latency and throughput using the same image,
 workload, worker count, standby count, and machine. Repeat with more jobs
 and alternate run order before making performance claims. Do not infer
-security parity or enable production TenseiCode execution from this test.
+security parity or enable production execution from this test.
 
 ## Benchmark
 
@@ -470,7 +470,7 @@ and throughput fell to 2.34 jobs/s. These runs were reported by the owner
 on the same Windows laptop; workload and host conditions matter.
 
 An additional public-case comparison used 12 submissions of four cases
-each (MSE, dot product, softmax), concurrency 2. TenseiCode's local WASI
+each (MSE, dot product, softmax), concurrency 2. A local WASI
 runner achieved 1987.94 ms p50 / 2496.22 ms p95 / 0.999 submissions/s.
 Ryū achieved 1590.56 ms p50 / 2279.94 ms p95 / 1.149 submissions/s.
 Both checked 48/48 correct cases, with 48/48 warm Ryū executions.
@@ -521,11 +521,11 @@ Docker integration regression for exit code, output streams and cleanup.
 v0.3.1 adds a regression for three standby containers, one active worker,
 and a second queued submission; it confirms both results and pool cleanup.
 
-## TenseiCode
+## Integration
 
-See [integration design](docs/tenseicode.md). Ryū is separate from the platform;
-no TenseiCode code, private fixtures, database or billing changes are part of
-this repository. The default Python image is standard-library only; the optional CPU ML image
+See [integration design](docs/integration.md). Ryū is a standalone execution
+engine. Integrating applications retain responsibility for their own code,
+private fixtures, data storage, authentication and billing. The default Python image is standard-library only; the optional CPU ML image
 is a separate configuration that requires its own verification. Stronger
 public-submission isolation remains future work.
 
@@ -535,7 +535,7 @@ public-submission isolation remains future work.
 - 0.4: opt-in trusted ML package image and memory profiles; validate the ML workload suite.
 - 0.5: experimental single-use ML preload; compare paced and sustained latency.
 - 0.6: separate runtime pools and shared global admission; verify routing and sustained performance.
-- Next: stronger isolation, authenticated workers and a TenseiCode shadow adapter.
+- Next: stronger isolation, authenticated workers and a generic judge adapter for shadow testing.
 
 MIT. See [LICENSE](LICENSE).
 
