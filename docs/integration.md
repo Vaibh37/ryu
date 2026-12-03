@@ -1,12 +1,12 @@
-# TenseiCode integration: staged migration
+# Application integration: staged migration
 
-Ryū is intended to replace the **execution transport**, not TenseiCode's
-problem contracts, private test fixtures, numerical comparators, authentication,
-billing or persisted submission records. This document proposes an adapter;
-the TenseiCode repository has not been changed.
+Ryū is a standalone **execution transport**. An integrating application retains
+responsibility for its own problem contracts, private test fixtures, numerical
+comparators, authentication, billing and persisted submission records. This
+example describes a possible adapter for a code-judging application.
 
 ```
-Browser -> TenseiCode API -> existing trusted judge orchestration
+Browser -> Application API -> trusted judge orchestration
                        |
                        +-> Ryū loopback REST API
                               |
@@ -49,7 +49,7 @@ Send one private test at a time and avoid exposing private fixtures in responses
    tests, workload benchmarks and image scan. The default runtime remains standard
    library only. Measure memory and latency before choosing a profile; do not
    raise limits further without review.
-3. Audit the current TenseiCode judge harness and private-case boundaries.
+3. Audit the application's judge harness and private-case boundaries.
 4. Compare outputs and latency against a representative full problem catalog,
    including numerical precision, large integers, malformed output, timeouts,
    crashes and imports. Keep the current judge active during shadow testing.
@@ -63,7 +63,7 @@ Ryū launches a fresh container per execution. v0.2 can prestart unused
 single-use containers at the default memory profile. It never reuses a
 container that has run student code. Container startup and cleanup can still
 be slower than the existing worker; measure cold and warm performance and
-compare the actual TenseiCode harness before enabling the adapter.
+compare the application's actual harness before enabling the adapter.
 
 
 ## Runtime lanes (v0.6 local development preview)
@@ -78,32 +78,32 @@ based on the problem's runtime requirement:
 The response includes `runtime`, `ml_preloaded` and `execution_mode`.
 Do not accept arbitrary runtime values from the submission or parse imports
 to choose an image. The lane is a resource/performance choice, not a
-package policy. The existing TenseiCode judge remains authoritative; no
-TenseiCode files have been modified. Run local shadow tests with public
+package policy. Keep the existing judge authoritative during evaluation.
+Run local shadow tests with public
 fixtures before any production integration. Keep the comparator outside
 the execution container and keep private expected answers out of user code.
 
 ## v0.7 authenticated API
 
 Every Ryū HTTP endpoint now requires `Authorization: Bearer <RYU_API_TOKEN>`.
-The v0.6 local preview adapter needs an authenticated update before it can use
-v0.7. Keep the token in trusted judge-side configuration only; never include
+Adapters built for the v0.6 local preview need an authenticated update before
+they can use v0.7. Keep the token in trusted judge-side configuration only; never include
 it in generated harnesses, private tests, logs or browser code. Missing/invalid
 credentials are infrastructure failures (401), not incorrect submissions.
-The current WASI judge remains authoritative. The new `sandbox_runtime`
+Keep any existing judge authoritative during evaluation. The `sandbox_runtime`
 response field reflects the operator-selected runtime; it does not establish
-security parity with WASI. The `cleanup_uncertain` stats flag and unavailable
+security parity with another execution backend. The `cleanup_uncertain` stats flag and unavailable
 health status must prevent routing new jobs to an unhealthy service.
 
 ## v0.7.1 bounded input transport
 
 The execution API keeps its 512 KiB HTTP body limit and 64 KiB code field
-limit; the decoded stdin field now permits at most 128 KiB UTF-8. The
-local v5 preview uses the existing code field for the trusted driver, and
-sends UTF-8 student source as base64 inside a JSON stdin record with
-functionName and args. This avoids source escaping inflation without
-compression or decompression risk. The 64,000-byte student source limit
-is unchanged; excessive combined input is a judge infrastructure error.
+limit; the decoded stdin field now permits at most 128 KiB UTF-8. An
+adapter may use the existing code field for a trusted driver and send UTF-8
+submitted source as base64 inside a JSON stdin record with function metadata
+and arguments. This avoids repeated source escaping without compression or
+decompression risk. Apply an application-specific source limit that fits the
+encoded transport; excessive combined input is an infrastructure error.
 The private answers and catalog remain outside the guest. Body and decoded
 field limits are independent. No production judge is enabled by this change.
 
@@ -112,4 +112,4 @@ field limits are independent. No production judge is enabled by this change.
 HTTP 429 may indicate either the body-read gate or engine admission.
 HTTP 408 means an execution request body was not received within five
 seconds. Both are infrastructure conditions, not student verdicts.
-Keep the current WASI production judge unchanged during local evaluation.
+Keep the existing production judge unchanged during local evaluation.

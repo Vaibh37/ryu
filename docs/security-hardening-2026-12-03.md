@@ -118,7 +118,7 @@ deployment security requirements below are completed and verified.
 - Private communication between the application backend and Ryū.
 - No public Ryū execution endpoint.
 - Service credentials stored server-side only.
-- TenseiCode user authentication, authorization and per-user quotas.
+- Integrating application user authentication, authorization and per-user quotas.
 - Upstream connection, request and timeout limits.
 - Monitoring, incident shutdown and manual orphan reconciliation.
 - Repeat isolation and recovery validation on the actual host.
