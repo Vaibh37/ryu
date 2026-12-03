@@ -251,6 +251,23 @@ impl Engine {
         }
     }
 
+    pub async fn require_empty_managed_daemon(&self) -> Result<(), EngineError> {
+        let runtime = self.runtime().await?;
+        runtime.require_clean()?;
+        let containers = control(runtime.command().args([
+            "ps", "--all", "--quiet", "--filter", "label=ryu.managed=true",
+        ])).await?;
+
+        if !containers.trim().is_empty() {
+            tracing::error!(
+                count = containers.lines().count(),
+                "startup blocked: existing Ryū-managed containers"
+            );
+            return Err(EngineError::Infrastructure);
+        }
+        Ok(())
+    }
+
     pub async fn execute(&self, request: ExecuteRequest) -> Result<ExecutionResult, EngineError> {
         request.validate_for(self.profile)?;
         if let Some(runtime) = self.runtime.get() {
@@ -453,6 +470,7 @@ impl MultiEngine {
         for lane in [&python, &numpy, &torch] {
             lane.check_runtime().await?;
         }
+        python.require_empty_managed_daemon().await?;
         let python = python.with_warm_pool(config.python_pool).await?;
         let numpy = match numpy.with_warm_pool(config.numpy_pool).await {
             Ok(lane) => lane,
@@ -1393,6 +1411,186 @@ mod tests {
         assert!(pinned_image(&format!("python@sha256:{digest}")));
         assert!(!pinned_image("python:3.11-slim"));
         assert!(!pinned_image("sha256:bad"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn removal_api_failure_closes_all_lanes() {
+        use axum::{body::Body, http::{Request, StatusCode}};
+        use tokio::net::UnixListener;
+        use tower::ServiceExt;
+
+        struct SocketGuard(std::path::PathBuf);
+        impl Drop for SocketGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let path = SocketGuard(std::env::temp_dir().join(
+            format!("ryu-fault-{}.sock", Uuid::new_v4().simple())
+        ));
+
+        let listener = UnixListener::bind(&path.0).unwrap();
+        let host = format!("unix://{}", path.0.display());
+
+        let fault = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buffer).await.unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&buffer[..n]);
+                assert!(request.len() <= 16384);
+            }
+
+            let text = String::from_utf8_lossy(&request);
+            assert!(text.starts_with("DELETE "));
+            assert!(text.contains("/containers/ryu-fault-fixture"));
+
+            let body = r#"{"message":"injected cleanup failure"}"#;
+
+            let response = format!(
+                "HTTP/1.1 503 Service Unavailable\r\n\
+                 Content-Type: application/json\r\n\
+                 Content-Length: {}\r\n\
+                 Connection: close\r\n\r\n{}",
+                body.len(), body
+            );
+
+            stream.write_all(response.as_bytes()).await.unwrap();
+            drop(stream);
+            listener
+        });
+
+        let runtime = Arc::new(DockerRuntime {
+            api: Some(Docker::connect_with_local(
+                &host, CONTROL_TIMEOUT.as_secs(), API_DEFAULT_VERSION
+            ).unwrap()),
+            host,
+            sandbox: SandboxRuntime::Runsc,
+            cleanup_uncertain: AtomicBool::new(false),
+        });
+
+        let shared = Arc::new(OnceCell::new());
+        shared.set(runtime.clone()).unwrap();
+
+        let slots = Arc::new(Semaphore::new(1));
+        let admission = Arc::new(Semaphore::new(2));
+
+        let make_lane = |profile| {
+            let mut lane = Engine::new_for_profile(
+                format!("sha256:{}", "a".repeat(64)), 1, 1, profile
+            ).unwrap();
+
+            lane.runtime = shared.clone();
+            lane.slots = slots.clone();
+            lane.admission = admission.clone();
+
+            lane.pool = Some(Arc::new(WarmPool {
+                runtime: runtime.clone(),
+                image: lane.image.clone(),
+                memory_mib: profile.warm_memory_mib(),
+                profile,
+                ml_preload: false,
+                target: 1,
+                state: Mutex::new(PoolState::default()),
+                changed: Notify::new(),
+            }));
+
+            lane
+        };
+
+        let multi = MultiEngine {
+            python: make_lane(RuntimeProfile::Python),
+            numpy: make_lane(RuntimeProfile::Numpy),
+            torch: make_lane(RuntimeProfile::Ml),
+            memory_ceiling_mib: 3840,
+        };
+
+        assert!(runtime.require_clean().is_ok());
+
+        let result = ExecutionResult {
+            id: "fault-fixture".into(),
+            verdict: Verdict::Success,
+            exit_code: Some(0),
+            stdout: "42".into(),
+            stderr: String::new(),
+            output_truncated: false,
+            queue_ms: 0,
+            elapsed_ms: 10,
+            execution_mode: ExecutionMode::Warm,
+            ml_preloaded: false,
+            runtime: "python".into(),
+            sandbox_runtime: "runsc".into(),
+            prepare_ms: 0,
+            inspect_ms: 0,
+            cleanup_ms: 0,
+            end_to_end_ms: 0,
+        };
+
+        assert!(matches!(
+            cleanup_result(&runtime, "ryu-fault-fixture", Ok(result)).await,
+            Err(EngineError::Infrastructure)
+        ));
+
+        let listener = timeout(Duration::from_secs(5), fault)
+            .await.unwrap().unwrap();
+
+        assert!(runtime.require_clean().is_err());
+
+        for lane in [&multi.python, &multi.numpy, &multi.torch] {
+            let pool = lane.pool.as_ref().unwrap();
+            pool.replenish().await;
+            assert_eq!(pool.state.lock().await.pending, 0);
+        }
+
+        let stats = multi.stats().await;
+        assert_eq!(stats["cleanup_uncertain"].as_bool(), Some(true));
+
+        let token = "a".repeat(64);
+        let auth = format!("Bearer {token}");
+
+        let app = crate::api::multi_router(
+            multi,
+            crate::api::ApiToken::parse(&token).unwrap()
+        );
+
+        for (lane, memory) in [
+            ("python", 256), ("numpy", 512), ("torch", 1024)
+        ] {
+            assert_eq!(
+                stats["pools"][lane]["cleanup_uncertain"].as_bool(),
+                Some(true)
+            );
+
+            let response = app.clone().oneshot(
+                Request::post(format!("/v1/execute/{lane}"))
+                    .header("authorization", auth.as_str())
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"code":"print(42)","memory_mib":{memory},"timeout_ms":3000}}"#
+                    ))).unwrap()
+            ).await.unwrap();
+
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+
+        let health = app.oneshot(
+            Request::get("/health")
+                .header("authorization", auth.as_str())
+                .body(Body::empty()).unwrap()
+        ).await.unwrap();
+
+        assert_eq!(health.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        assert!(timeout(
+            Duration::from_millis(100), listener.accept()
+        ).await.is_err());
+
+        println!("PASS: cleanup failure blocks all three lanes");
     }
 
     #[tokio::test]

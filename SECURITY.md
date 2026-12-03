@@ -152,3 +152,16 @@ internet-sourced submissions.
   assessment remain necessary before handling hostile public submissions.
   Do not expose this experimental service or substitute it for the current
   production judge merely because the smoke test passes.
+
+## Security hardening (2026-12-03)
+
+Startup rejects existing Ryū-managed containers. An exclusive
+same-account process lock prevents concurrent executable instances.
+Linux SIGTERM triggers graceful shutdown.
+
+Authenticated requests share a burst capacity of 32 and refill rate
+of 16 requests per second. Health checks have additional rate and
+concurrency limits.
+
+See [the security review](docs/security-hardening-2026-12-03.md)
+for evidence, remaining risks and deployment requirements.
