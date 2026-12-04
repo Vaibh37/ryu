@@ -1,0 +1,48 @@
+name: Experimental checkpoint restore benchmark
+
+on:
+  push:
+    branches: [perf/checkpoint-prototype]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  isolated-prototype:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install the same pinned gVisor release as Ryū performance validation
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/runsc"
+          cd "$RUNNER_TEMP/runsc"
+          url="https://storage.googleapis.com/gvisor/releases/release/20261123.2/$(uname -m)"
+          curl --fail --location --retry 3 --silent --show-error "$url/gvisor.tar.zstd" -o gvisor.tar.zstd
+          curl --fail --location --retry 3 --silent --show-error "$url/gvisor.tar.zstd.sha512" -o gvisor.tar.zstd.sha512
+          sha512sum -c gvisor.tar.zstd.sha512
+          sudo tar --zstd -xf gvisor.tar.zstd -C /usr/local/bin
+          runsc --version
+      - name: Prepare trusted immutable CPU ML image
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build -t ryu-checkpoint-test runtimes/ml
+          image="$(docker image inspect --format '{{.Id}}' ryu-checkpoint-test)"
+          echo "APPROVED_IMAGE $image"
+          cid="$(docker create "$image")"
+          trap 'docker rm "$cid" >/dev/null' EXIT
+          mkdir -p "$RUNNER_TEMP/checkpoint-rootfs"
+          docker export "$cid" | sudo tar --same-owner --same-permissions -xf - -C "$RUNNER_TEMP/checkpoint-rootfs"
+      - name: Measure fresh launch vs fresh snapshot restore
+        run: |
+          sudo python3 scripts/benchmark_checkpoint_prototype.py --rootfs "$RUNNER_TEMP/checkpoint-rootfs" --output "$RUNNER_TEMP/checkpoint-result.json" --pairs 8
+      - uses: actions/upload-artifact@v4
+        with:
+          name: checkpoint-prototype-results
+          path: ${{ runner.temp }}/checkpoint-result.json
