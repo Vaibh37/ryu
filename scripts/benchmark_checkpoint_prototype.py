@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 import statistics
 import subprocess
-import tempfile
+from contextlib import nullcontext
 import time
 import uuid
 
@@ -80,6 +80,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rootfs", required=True, type=Path)
     ap.add_argument("--output", required=True, type=Path)
+    ap.add_argument("--workspace", required=True, type=Path)
     ap.add_argument("--pairs", type=int, default=8)
     args = ap.parse_args()
     rootfs = args.rootfs.resolve()
@@ -87,8 +88,12 @@ def main():
         raise SystemExit("requires a disposable root-owned OCI rootfs")
     if not 2 <= args.pairs <= 20:
         raise SystemExit("pairs must be 2–20")
-    with tempfile.TemporaryDirectory(prefix="ryu-checkpoint-") as temp:
-        top = Path(temp)
+    # The supervising process owns the temporary directory and removes it
+    # after this private mount namespace exits, not while it is still alive.
+    workspace = args.workspace.resolve()
+    if not workspace.is_dir() or any(workspace.iterdir()) or workspace.stat().st_uid != 0:
+        raise SystemExit("workspace must be an empty, root-owned disposable directory")
+    with nullcontext(workspace) as top:
         bundle = top / "bundle"
         bundle.mkdir()
         # Absolute rootfs path is the same approved immutable test image for all runs.
@@ -251,7 +256,7 @@ def main():
                     break
                 run(["umount", target])
             assert not mounts_at_target(), "private runtime mount still present"
-            print("CHECKPOINT_CLEANUP_OK", flush=True)
+            print("CHECKPOINT_SANDBOX_CLEANUP_OK", flush=True)
 
 
 if __name__ == "__main__":
