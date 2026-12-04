@@ -45,7 +45,18 @@ jobs:
           docker export "$cid" | sudo tar --same-owner --same-permissions -xf - -C "$RUNNER_TEMP/checkpoint-rootfs"
       - name: Measure fresh launch vs fresh snapshot restore
         run: |
-          sudo unshare --mount --propagation private python3 scripts/benchmark_checkpoint_prototype.py --rootfs "$RUNNER_TEMP/checkpoint-rootfs" --output "$RUNNER_TEMP/checkpoint-result.json" --pairs 8
+          set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/ckpt-probe.XXXXXXXX")"
+          sudo chown root:root "$work"
+          cleanup() {
+            sudo rm -rf --one-file-system -- "$work"
+            test ! -e "$work"
+          }
+          trap cleanup EXIT
+          sudo unshare --mount --propagation private python3 scripts/benchmark_checkpoint_prototype.py --workspace "$work" --rootfs "$RUNNER_TEMP/checkpoint-rootfs" --output "$RUNNER_TEMP/checkpoint-result.json" --pairs 8
+          cleanup
+          trap - EXIT
+          echo CHECKPOINT_HOST_CLEANUP_OK
       - uses: actions/upload-artifact@v4
         if: always()
         with:
