@@ -239,9 +239,19 @@ def main():
                 delete(cid)
             # All sandboxes in the experiment's private runsc root must be gone.
             assert not json.loads(call("list", "--format=json", capture=True) or "[]")
-            # runsc may bind-mount its private state root on itself.
-            if subprocess.run(["mountpoint", "-q", str(top/"runtime")]).returncode == 0:
-                run(["umount", str(top/"runtime")])
+            # Each runsc invocation can stack a bind mount at the state
+            # root. Unmount *all* layers, only the exact private path.
+            # The CI process also runs in a private mount namespace.
+            target = str(top/"runtime")
+            def mounts_at_target():
+                return sum(line.split()[4] == target for line in
+                           Path("/proc/self/mountinfo").read_text().splitlines())
+            for _ in range(128):
+                if not mounts_at_target():
+                    break
+                run(["umount", target])
+            assert not mounts_at_target(), "private runtime mount still present"
+            print("CHECKPOINT_CLEANUP_OK", flush=True)
 
 
 if __name__ == "__main__":
