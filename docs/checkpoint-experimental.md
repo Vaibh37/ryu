@@ -16,7 +16,9 @@ does not certify the privileged launcher for untrusted public traffic.
   image provenance; an image ID argument alone is not proof of provenance.
 - Provision a fresh root-owned state directory under `/var/lib` (0711),
   `private/` (0700), `private/rootfs/` and the verified gVisor executable
-  `runsc` (under state, outside private/) and trusted script `private/launcher.py`. All ancestor
+  `runsc` and the release sibling `gvisor-bin/` directory (both under state,
+  outside private/; executable/traversable for dropped-privilege processes),
+  and trusted script `private/launcher.py`. All ancestor
   directories must be root-owned and not group/world writable or symlinks.
 - Run the broker independently as root in a private mount namespace, with
   an explicitly authorized **non-root** service UID/GID. The API runs as

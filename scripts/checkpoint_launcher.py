@@ -263,6 +263,16 @@ class Launcher:
         self.work.mkdir(mode=0o700)
         self.snapshot = self.work/"snapshot"
         self.runsc = trusted_path(self.state/"runsc")
+        # Modern gVisor releases execute sidecar binaries from this sibling
+        # directory, including after dropping privileges. Keep them trusted.
+        sidecars=trusted_path(self.state/"gvisor-bin")
+        if not sidecars.is_dir() or not any(sidecars.iterdir()):
+            raise RuntimeError("verified gVisor sidecars required")
+        for root, dirs, files in os.walk(sidecars,followlinks=False):
+            for name in dirs+files:
+                entry=trusted_path(Path(root)/name)
+                if not (entry.is_dir() or entry.is_file()):
+                    raise ValueError("invalid gVisor sidecar")
         version = subprocess.check_output([str(self.runsc),"--version"],env=HOST_ENV,timeout=5,text=True)
         if version.splitlines()[0].strip()!=PINNED_RUNSC_VERSION:
             raise RuntimeError("unverified gVisor release")
