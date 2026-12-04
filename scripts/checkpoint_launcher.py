@@ -262,12 +262,12 @@ class Launcher:
         self.work = self.private/"work"
         self.work.mkdir(mode=0o700)
         self.snapshot = self.work/"snapshot"
-        self.runsc = trusted_path(self.private/"runsc")
+        self.runsc = trusted_path(self.state/"runsc")
         version = subprocess.check_output([str(self.runsc),"--version"],env=HOST_ENV,timeout=5,text=True)
         if version.splitlines()[0].strip()!=PINNED_RUNSC_VERSION:
             raise RuntimeError("unverified gVisor release")
         self.prefix = [str(self.runsc),"--root",str(self.work/"runtime"),"--network=none",
-                       "--restore-spec-validation=enforce","--log=/dev/null"]
+                       "--restore-spec-validation=enforce"]
         self.jobs = threading.BoundedSemaphore(workers)
         self.fault = threading.Event()
         self.active = set()
@@ -312,7 +312,13 @@ class Launcher:
         self.command(["create","--bundle",str(bundle),cid],io=io)
 
     def list_ids(self):
-        return {row["id"] for row in json.loads(self.command(["list","--format=json"],capture=True) or b"[]")}
+        rows=json.loads(self.command(["list","--format=json"],capture=True) or b"[]")
+        # runsc emits JSON null for an empty list.
+        if rows is None:
+            rows=[]
+        if type(rows) is not list:
+            raise RuntimeError("invalid runtime list")
+        return {row["id"] for row in rows}
 
     def clean(self,cid,io,proc=None):
         try:
@@ -350,6 +356,16 @@ class Launcher:
             io.close_guest_ends()
             collect_ready(io)
             self.command(["checkpoint","--image-path",str(self.snapshot),"--compression=none",cid])
+        except Exception:
+            # This template has no tenant data. Preserve bounded startup errors
+            # from the gVisor CLI without blocking on an open pipe.
+            os.set_blocking(io.rerr,False)
+            try:
+                error=os.read(io.rerr,8192)
+            except BlockingIOError:
+                error=b""
+            print("CHECKPOINT_TEMPLATE_ERROR",error.decode("utf-8","replace"),flush=True)
+            raise
         finally:
             self.clean(cid,io)
         if not self.snapshot.is_dir() or not any(self.snapshot.iterdir()):

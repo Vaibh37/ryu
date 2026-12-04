@@ -86,7 +86,7 @@ jobs:
           sudo chmod 0755 "$state/private/rootfs"
           sudo install -m0755 scripts/checkpoint_launcher.py "$state/private/launcher.py"
           # Keep the verified binary outside any runner-writable directory.
-          sudo install -o root -g root -m0755 /usr/local/bin/runsc "$state/private/runsc"
+          sudo install -o root -g root -m0755 /usr/local/bin/runsc "$state/runsc"
           image="$(docker image inspect --format '{{.Id}}' ryu-checkpoint-test)"
           broker= api=
           stop_broker() {
