@@ -72,6 +72,28 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let args: Vec<String> = env::args().skip(1).collect();
     match args.as_slice() {
+        #[cfg(target_os = "linux")]
+        [verb] if verb == "serve-checkpoint" => {
+            let token = api::ApiToken::parse(
+                &env::var("RYU_API_TOKEN").map_err(|_| "RYU_API_TOKEN is required")?,
+            )?;
+            let addr: SocketAddr = env::var("RYU_BIND")
+                .unwrap_or_else(|_| "127.0.0.1:8090".into()).parse()?;
+            if !addr.ip().is_loopback() {
+                return Err("checkpoint service requires loopback binding".into());
+            }
+            let socket = env::var("RYU_CHECKPOINT_SOCKET")
+                .map_err(|_| "RYU_CHECKPOINT_SOCKET is required")?;
+            let engine = ryu_exec::checkpoint::CheckpointEngine::new(
+                socket.into(), config_usize("RYU_WORKERS", 2)?, config_usize("RYU_QUEUE", 16)?,
+            )?;
+            engine.check_runtime().await?;
+            let listener = tokio::net::TcpListener::bind(addr).await?;
+            tracing::info!(%addr, "Ryū experimental checkpoint API listening");
+            axum::serve(listener, api::checkpoint_router(engine, token))
+                .with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; })
+                .await?;
+        }
         [verb] if verb == "serve" => {
             let token = api::ApiToken::parse(
                 &env::var("RYU_API_TOKEN").map_err(|_| "RYU_API_TOKEN is required to serve")?,
@@ -161,11 +183,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         [] => print_help(),
         [arg] if arg == "--help" || arg == "-h" => print_help(),
         [arg] if arg == "--version" || arg == "-V" => println!("ryu {}", env!("CARGO_PKG_VERSION")),
-        _ => return Err("usage: ryu serve | ryu run <python-file> | ryu --help".into()),
+        _ => return Err("usage: ryu serve | ryu serve-checkpoint | ryu run <python-file> | ryu --help".into()),
     }
     Ok(())
 }
 
 fn print_help() {
-    println!("Ryū v{}\n\n  ryu serve             Start the local execution API\n  ryu run <file.py>     Execute a Python file\n  ryu --version         Print version\n\nConfiguration: RYU_API_TOKEN (serve required), RYU_SANDBOX_RUNTIME, RYU_PROFILE, RYU_ML_PRELOAD, RYU_IMAGE, RYU_WORKERS, RYU_QUEUE, RYU_WARM_POOL, RYU_DOCKER_CONTROL, RYU_BIND, RUST_LOG\nMulti: RYU_MULTI_PYTHON_IMAGE, RYU_MULTI_ML_IMAGE, RYU_MULTI_NUMPY_IMAGE, RYU_MULTI_PYTHON_POOL, RYU_MULTI_NUMPY_POOL, RYU_MULTI_TORCH_POOL, RYU_TORCH_REFILL_LIMIT", env!("CARGO_PKG_VERSION"));
+    println!("Ryū v{}\n\n  ryu serve             Start the local execution API\n  ryu serve-checkpoint  Start opt-in experimental Linux checkpoint API\n  ryu run <file.py>     Execute a Python file\n  ryu --version         Print version\n\nConfiguration: RYU_API_TOKEN (serve required), RYU_SANDBOX_RUNTIME, RYU_PROFILE, RYU_ML_PRELOAD, RYU_IMAGE, RYU_WORKERS, RYU_QUEUE, RYU_WARM_POOL, RYU_DOCKER_CONTROL, RYU_BIND, RUST_LOG\nMulti: RYU_MULTI_PYTHON_IMAGE, RYU_MULTI_ML_IMAGE, RYU_MULTI_NUMPY_IMAGE, RYU_MULTI_PYTHON_POOL, RYU_MULTI_NUMPY_POOL, RYU_MULTI_TORCH_POOL, RYU_TORCH_REFILL_LIMIT", env!("CARGO_PKG_VERSION"));
 }

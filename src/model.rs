@@ -136,6 +136,7 @@ pub enum ExecutionMode {
     #[default]
     Cold,
     Warm,
+    Checkpoint,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

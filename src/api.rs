@@ -144,6 +144,36 @@ pub fn multi_router(engine: MultiEngine, token: ApiToken) -> Router {
         .with_state(engine)
 }
 
+
+#[cfg(target_os = "linux")]
+pub fn checkpoint_router(engine: crate::checkpoint::CheckpointEngine, token: ApiToken) -> Router {
+    Router::new()
+        .route("/v1/stats", get(checkpoint_stats))
+        .route("/v1/execute", post(checkpoint_execute))
+        .route("/v1/execute/torch", post(checkpoint_execute))
+        .route("/health", get(checkpoint_health))
+        .route_layer(middleware::from_fn_with_state(token, require_token))
+        .layer(Extension(Ingress::new()))
+        .layer(DefaultBodyLimit::max(512 * 1024))
+        .with_state(engine)
+}
+
+#[cfg(target_os = "linux")]
+async fn checkpoint_health(State(engine): State<crate::checkpoint::CheckpointEngine>) -> Response {
+    match engine.check_runtime().await {
+        Ok(()) => (StatusCode::OK, Json(json!({"status":"ok","version":env!("CARGO_PKG_VERSION"),"backend":"checkpoint"}))).into_response(),
+        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"status":"unavailable"}))).into_response(),
+    }
+}
+#[cfg(target_os = "linux")]
+async fn checkpoint_stats(State(engine): State<crate::checkpoint::CheckpointEngine>) -> Json<serde_json::Value> {
+    Json(engine.stats().await)
+}
+#[cfg(target_os = "linux")]
+async fn checkpoint_execute(State(engine): State<crate::checkpoint::CheckpointEngine>, BoundedJson(request): BoundedJson) -> Response {
+    execute_response(engine.execute(request).await)
+}
+
 async fn multi_health(State(engine): State<MultiEngine>) -> Response {
     match engine.check_runtime().await {
         Ok(()) => (
