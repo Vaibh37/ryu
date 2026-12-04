@@ -305,7 +305,7 @@ class Launcher:
     def command(self, args, cwd=None, capture=False, timeout=30, io=None):
         streams=io.guest() if io else {"stdin":subprocess.DEVNULL,
              "stdout":subprocess.PIPE if capture else subprocess.DEVNULL,
-             "stderr":subprocess.PIPE if capture else subprocess.DEVNULL}
+             "stderr":subprocess.PIPE}
         r=subprocess.run(self.prefix+args,cwd=cwd,env=HOST_ENV,**streams,timeout=timeout,check=True)
         return r.stdout
 
@@ -331,10 +331,28 @@ class Launcher:
         return {row["id"] for row in rows}
 
     def clean(self,cid,io,proc=None):
+        verified=False
         try:
-            self.command(["delete","--force",cid])
-            if cid in self.list_ids():
-                raise RuntimeError("sandbox still present")
+            # A short-lived runtime teardown race is retryable only for this
+            # job's exact ID. Never pretend a nonzero delete was successful.
+            for attempt in range(3):
+                try:
+                    self.command(["delete","--force",cid],timeout=10)
+                    if cid in self.list_ids():
+                        raise RuntimeError("sandbox still present")
+                    group=Path("/sys/fs/cgroup/ryu-checkpoint")/cid
+                    if group.exists():
+                        raise RuntimeError("job cgroup still present")
+                    verified=True
+                    break
+                except (subprocess.CalledProcessError,subprocess.TimeoutExpired,RuntimeError) as e:
+                    detail=getattr(e,"stderr",None)
+                    print("CHECKPOINT_DELETE_RETRY",cid,attempt+1,type(e).__name__,
+                          (detail or b"").decode("utf-8","replace")[:400],flush=True)
+                    if attempt<2:
+                        time.sleep(.1*(attempt+1))
+            if not verified:
+                raise RuntimeError("sandbox removal or cgroup cleanup not verified")
         except BaseException:
             self.fault.set()
             raise
@@ -347,12 +365,12 @@ class Launcher:
                     proc.kill()
                     proc.wait(timeout=5)
                     self.fault.set()
-            with self.lock:
-                self.active.discard(cid)
         # Only our operator-created bundle; never follow guest-controlled paths.
         try:
             (self.work/cid/"config.json").unlink()
             (self.work/cid).rmdir()
+            with self.lock:
+                self.active.discard(cid)
         except BaseException:
             self.fault.set()
             raise
@@ -530,7 +548,9 @@ def serve(args):
                     # Keep the API error generic; operator diagnostics never
                     # include source code, user stdin or the service token.
                     launch.fault.set()
-                    print("CHECKPOINT_FAILURE",type(e).__name__,str(e)[:200],flush=True)
+                    detail=getattr(e,"stderr",None)
+                    print("CHECKPOINT_FAILURE",type(e).__name__,str(e)[:200],
+                          (detail or b"").decode("utf-8","replace")[:400],flush=True)
                     send(conn,"unavailable")
                 else:
                     send(conn,"ok",result)
@@ -566,7 +586,7 @@ def serve(args):
             pending=list(threads)
         for thread in pending:
             thread.join()
-        if launch.list_ids() or launch.fault.is_set():
+        if launch.list_ids() or launch.active or launch.fault.is_set():
             raise RuntimeError("launcher cleanup uncertain")
         print("CHECKPOINT_LAUNCHER_CLEANUP_OK",flush=True)
 
