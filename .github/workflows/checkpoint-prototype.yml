@@ -57,6 +57,20 @@ jobs:
           cleanup
           trap - EXIT
           echo CHECKPOINT_HOST_CLEANUP_OK
+      - name: Validate real framed job dispatch and isolation
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/ckpt-dispatch.XXXXXXXX")"
+          sudo chown root:root "$work"
+          cleanup() {
+            sudo rm -rf --one-file-system -- "$work"
+            test ! -e "$work"
+          }
+          trap cleanup EXIT
+          sudo unshare --mount --propagation private python3 scripts/test_checkpoint_dispatch.py --workspace "$work" --rootfs "$RUNNER_TEMP/checkpoint-rootfs"
+          cleanup
+          trap - EXIT
+          echo DISPATCH_HOST_CLEANUP_OK
       - uses: actions/upload-artifact@v4
         if: always()
         with:
