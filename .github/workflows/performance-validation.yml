@@ -1,0 +1,129 @@
+name: Paired gVisor performance validation
+
+on:
+  push:
+    branches: [perf/native-control-and-refill]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  paired:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: a0271de8559a9ab22963b626ef9b39a18ff7d295
+          path: baseline
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build both releases on the same host
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/ryu-perf-target"
+          cargo build --locked --release --manifest-path baseline/Cargo.toml
+          cp "$CARGO_TARGET_DIR/release/ryu" "$RUNNER_TEMP/ryu-baseline"
+          cargo build --locked --release --manifest-path candidate/Cargo.toml
+          cp "$CARGO_TARGET_DIR/release/ryu" "$RUNNER_TEMP/ryu-candidate"
+      - name: Install pinned gVisor and approved synthetic test images
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/runsc"
+          cd "$RUNNER_TEMP/runsc"
+          url="https://storage.googleapis.com/gvisor/releases/release/20261123.2/$(uname -m)"
+          curl --fail --location --retry 3 --silent --show-error "$url/gvisor.tar.zstd" -o gvisor.tar.zstd
+          curl --fail --location --retry 3 --silent --show-error "$url/gvisor.tar.zstd.sha512" -o gvisor.tar.zstd.sha512
+          sha512sum -c gvisor.tar.zstd.sha512
+          sudo tar --zstd -xf gvisor.tar.zstd -C /usr/local/bin
+          /usr/local/bin/runsc --version
+          sudo /usr/local/bin/runsc install
+          sudo systemctl restart docker
+          docker pull python:3.11-slim
+          docker run --rm --runtime=runsc --network none python:3.11-slim python -c 'print(42)'
+          docker build -t ryu-perf-ml "$GITHUB_WORKSPACE/candidate/runtimes/ml"
+          docker build -t ryu-perf-numpy "$GITHUB_WORKSPACE/candidate/runtimes/numpy"
+      - name: Validate runtime isolation and measure paired baseline and candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          export RYU_SANDBOX_RUNTIME=runsc RYU_DOCKER_CONTROL=api
+          export RYU_MULTI_PYTHON_IMAGE="$(docker image inspect --format '{{.Id}}' python:3.11-slim)"
+          export RYU_MULTI_ML_IMAGE="$(docker image inspect --format '{{.Id}}' ryu-perf-ml)"
+          export RYU_MULTI_NUMPY_IMAGE="$RYU_MULTI_ML_IMAGE"
+          export RYU_IMAGE="$RYU_MULTI_PYTHON_IMAGE"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/ryu-perf-target"
+          cargo test --locked --manifest-path candidate/Cargo.toml --test docker_execution -- --ignored --test-threads=1
+          cargo test --locked --manifest-path candidate/Cargo.toml --test multi_runtime -- --ignored --test-threads=1
+          export RYU_API_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+          echo "::add-mask::$RYU_API_TOKEN"
+          export RYU_BIND=127.0.0.1:8090 RYU_PROFILE=multi RYU_WORKERS=2 RYU_QUEUE=16
+          export RYU_MULTI_PYTHON_POOL=2 RYU_MULTI_NUMPY_POOL=2 RYU_MULTI_TORCH_POOL=2
+          export RUST_LOG=warn
+          mkdir -p "$RUNNER_TEMP/ryu-results"
+          pid=
+          stop_service() {
+            if [ -n "$pid" ]; then
+              if kill -0 "$pid" 2>/dev/null; then kill -INT "$pid"; fi
+              wait "$pid"
+              pid=
+            fi
+            test -z "$(docker ps -aq --filter label=ryu.managed=true)"
+          }
+          trap 'stop_service || true' EXIT
+          benchmark() {
+            local binary="$1" name="$2" limit="$3" numpy_image="$4"
+            export RYU_TORCH_REFILL_LIMIT="$limit" RYU_MULTI_NUMPY_IMAGE="$numpy_image"
+            "$RUNNER_TEMP/ryu-$binary" serve >"$RUNNER_TEMP/ryu-results/$name.stderr" 2>&1 &
+            pid=$!
+            local ready=0
+            for _ in $(seq 1 120); do
+              kill -0 "$pid" 2>/dev/null || return 1
+              if PYTHONPATH="$GITHUB_WORKSPACE/candidate/scripts" python3 -c 'from http_client import request_json; assert request_json("http://127.0.0.1:8090/health",timeout=10)["status"]=="ok"' >/dev/null 2>&1; then
+                ready=1
+                break
+              fi
+              sleep 1
+            done
+            test "$ready" = 1
+            python3 candidate/scripts/benchmark_health.py --jobs 30 --concurrency 2 --output "$RUNNER_TEMP/ryu-results/$name-health.json"
+            python3 candidate/scripts/benchmark_multi.py --jobs 24 --concurrency 2 --output "$RUNNER_TEMP/ryu-results/$name-multi.json"
+            stop_service
+          }
+          # Alternate order to reduce one-sided warm-cache effects.
+          benchmark baseline baseline-a 2 "$RYU_MULTI_ML_IMAGE"
+          benchmark candidate candidate-a 2 "$RYU_MULTI_ML_IMAGE"
+          benchmark candidate candidate-b 2 "$RYU_MULTI_ML_IMAGE"
+          benchmark baseline baseline-b 2 "$RYU_MULTI_ML_IMAGE"
+          # Isolated experiments; do not promote settings solely from one run.
+          benchmark candidate candidate-serial-refill 1 "$RYU_MULTI_ML_IMAGE"
+          numpy_id="$(docker image inspect --format '{{.Id}}' ryu-perf-numpy)"
+          benchmark candidate candidate-numpy-only 2 "$numpy_id"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          root=Path(os.environ["RUNNER_TEMP"])/"ryu-results"
+          for f in sorted(root.glob("*-health.json")):
+              h=json.loads(f.read_text())
+              m=json.loads(f.with_name(f.name.replace("-health","-multi")).read_text())
+              assert m["successes"]==24 and m["failures"]==0
+              print("PAIRED_RESULT", f.stem, json.dumps({
+                  "health_p50_ms":h["p50_ms"], "health_p95_ms":h["p95_ms"],
+                  "multi_p50_ms":m.get("p50_ms"), "multi_p95_ms":m.get("p95_ms"),
+                  "jobs_per_second":m["jobs_per_second"],
+                  "prepare":m["server_stage_ms"]["prepare_ms"],
+                  "workloads":m["by_workload"],
+              },sort_keys=True))
+          PY
+      - name: Verify no managed execution containers remain
+        if: always()
+        run: |
+          docker ps -a --filter label=ryu.managed=true
+          test -z "$(docker ps -aq --filter label=ryu.managed=true)"
