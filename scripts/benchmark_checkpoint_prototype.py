@@ -7,6 +7,7 @@ programs, no secrets, no host mounts exposed to the guest.
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import statistics
@@ -61,7 +62,7 @@ def run(args, *, cwd=None, capture=False, timeout=60):
 
 def summary(samples):
     return {"samples": len(samples), "p50_ms": round(statistics.median(samples), 2),
-            "p95_ms": round(sorted(samples)[__import__('math').ceil(.95*len(samples))-1], 2),
+            "p95_ms": round(sorted(samples)[math.ceil(.95*len(samples))-1], 2),
             "mean_ms": round(statistics.mean(samples), 2),
             "min_ms": round(min(samples), 2), "max_ms": round(max(samples), 2)}
 
@@ -148,12 +149,30 @@ def main():
         def case(kind, task):
             started = time.monotonic()
             cid = create()
+            restore_process = None
+            restore_log = None
             try:
                 if kind == "cold":
                     call("start", cid)
                     wait_ready(cid)
                 else:
-                    call("restore", "--image-path", str(snapshot), cid)
+                    # runsc restore may stay attached until init exits. Observe
+                    # the state transition rather than waiting for that process.
+                    restore_log = (top/"restore-command.log").open("wb")
+                    restore_process = subprocess.Popen(
+                        prefix + ["restore", "--image-path", str(snapshot), cid],
+                        stdin=subprocess.DEVNULL, stdout=restore_log, stderr=restore_log)
+                    deadline = time.monotonic()+30
+                    while time.monotonic() < deadline:
+                        if restore_process.poll() not in (None, 0):
+                            raise RuntimeError("restore command failed")
+                        state = json.loads(call("state", cid, capture=True, timeout=15))
+                        if state["status"] == "running":
+                            break
+                        time.sleep(.01)
+                    else:
+                        raise TimeoutError("restored sandbox not running")
+                    wait_ready(cid)
                 ready = time.monotonic()
                 expected = {"attention": 2.0, "autograd": [2.0, 4.0, 6.0]}[task]
                 # template contains no prior task; check both files before entering.
@@ -166,7 +185,17 @@ def main():
                 assert (abs(result-expected)<1e-5 if isinstance(expected, float) else result==expected), result
                 ended = time.monotonic()
             finally:
-                delete(cid)
+                try:
+                    delete(cid)
+                finally:
+                    if restore_process is not None:
+                        try:
+                            restore_process.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            restore_process.kill()
+                            restore_process.wait(timeout=5)
+                    if restore_log is not None:
+                        restore_log.close()
             return {"ready_ms": (ready-started)*1000, "result_ms": (ended-started)*1000,
                     "total_ms": (time.monotonic()-started)*1000}
 
@@ -201,15 +230,18 @@ def main():
             args.output.write_text(json.dumps(result, indent=2))
             print("CHECKPOINT_RESULT", json.dumps(result), flush=True)
         except BaseException:
-            log = top/"runsc.log"
-            if log.is_file():
-                print(log.read_text(errors="replace")[-16000:], flush=True)
+            for log in (top/"restore-command.log", top/"runsc.log"):
+                if log.is_file():
+                    print(log.read_text(errors="replace")[-16000:], flush=True)
             raise
         finally:
             for cid in tuple(live):
                 delete(cid)
             # All sandboxes in the experiment's private runsc root must be gone.
             assert not json.loads(call("list", "--format=json", capture=True) or "[]")
+            # runsc may bind-mount its private state root on itself.
+            if subprocess.run(["mountpoint", "-q", str(top/"runtime")]).returncode == 0:
+                run(["umount", str(top/"runtime")])
 
 
 if __name__ == "__main__":
