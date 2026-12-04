@@ -71,6 +71,7 @@ pub struct Engine {
     workers: usize,
     capacity: u32,
     pool: Option<Arc<WarmPool>>,
+    refill_limit: Option<usize>,
     runtime: Arc<OnceCell<Arc<DockerRuntime>>>,
 }
 
@@ -101,6 +102,7 @@ impl Engine {
             workers,
             capacity: (workers + queue) as u32,
             pool: None,
+            refill_limit: None,
             runtime: Arc::new(OnceCell::new()),
         })
     }
@@ -125,6 +127,18 @@ impl Engine {
         self.ml_preload
     }
 
+    /// Limit concurrent standby initialization, independently of job admission.
+    /// The default preserves the existing pool-sized refill concurrency.
+    pub fn with_refill_limit(mut self, limit: usize) -> Result<Self, EngineError> {
+        if self.pool.is_some() || !(1..=MAX_WARM_STANDBY).contains(&limit) {
+            return Err(EngineError::Invalid(
+                "refill limit must be 1–16 and configured before the warm pool",
+            ));
+        }
+        self.refill_limit = Some(limit);
+        Ok(self)
+    }
+
     /// Prepare bounded, one-shot containers before accepting requests.
     /// Standby capacity is independent from active job concurrency.
     /// The pool is optional; cold execution remains the safe fallback.
@@ -144,6 +158,7 @@ impl Engine {
             }
             return Ok(self);
         }
+        let refill_limit = self.refill_limit.unwrap_or(size).min(size);
         let pool = Arc::new(WarmPool {
             runtime: self.runtime().await?.clone(),
             image: self.image.clone(),
@@ -151,6 +166,8 @@ impl Engine {
             profile: self.profile,
             ml_preload: self.ml_preload,
             target: size,
+            refill_limit,
+            prepare_slots: Semaphore::new(refill_limit),
             state: Mutex::new(PoolState::default()),
             changed: Notify::new(),
         });
@@ -206,11 +223,24 @@ impl Engine {
 
     /// Approximate live counters; concurrent requests can change these between reads.
     pub async fn stats(&self) -> serde_json::Value {
-        let (target, ready, preparing, disabled) = if let Some(pool) = &self.pool {
+        let (target, ready, preparing, disabled, refill) = if let Some(pool) = &self.pool {
             let state = pool.state.lock().await;
-            (pool.target, state.ready.len(), state.pending, state.closed)
+            (
+                pool.target,
+                state.ready.len(),
+                state.pending,
+                state.closed,
+                serde_json::json!({
+                    "limit": pool.refill_limit,
+                    "active": pool.refill_limit.saturating_sub(pool.prepare_slots.available_permits()),
+                    "completed": state.prepare_completed,
+                    "failed": state.prepare_failed,
+                    "total_ms": state.prepare_total_ms,
+                    "max_ms": state.prepare_max_ms,
+                }),
+            )
         } else {
-            (0, 0, 0, true)
+            (0, 0, 0, true, serde_json::Value::Null)
         };
         let running = self.workers.saturating_sub(self.slots.available_permits());
         let admitted = (self.capacity as usize).saturating_sub(self.admission.available_permits());
@@ -225,6 +255,7 @@ impl Engine {
             "warm_ready": ready,
             "warm_preparing": preparing,
             "warm_disabled": disabled,
+            "warm_refill": refill,
             "warm_memory_mib": self.profile.warm_memory_mib(),
             "max_memory_mib": self.profile.max_memory_mib(),
             "runtime_profile": self.profile.as_str(),
@@ -422,6 +453,14 @@ impl MultiConfig {
 
 impl MultiEngine {
     pub async fn start(config: MultiConfig) -> Result<Self, EngineError> {
+        let limit = config.torch_pool;
+        Self::start_with_torch_refill_limit(config, limit).await
+    }
+
+    pub async fn start_with_torch_refill_limit(
+        config: MultiConfig,
+        torch_refill_limit: usize,
+    ) -> Result<Self, EngineError> {
         let memory_ceiling_mib = config.memory_ceiling_mib()?;
         let python = Engine::new_for_profile(
             config.python_image,
@@ -442,7 +481,8 @@ impl MultiEngine {
             config.queue,
             RuntimeProfile::Ml,
         )?
-        .with_ml_preload(true)?;
+        .with_ml_preload(true)?
+        .with_refill_limit(torch_refill_limit)?;
         for lane in [&mut numpy, &mut torch] {
             lane.slots = python.slots.clone();
             lane.admission = python.admission.clone();
@@ -511,13 +551,23 @@ impl MultiEngine {
     }
 
     pub async fn check_runtime(&self) -> Result<(), EngineError> {
+        // All lanes share the same pinned daemon. Check its capabilities once
+        // and each distinct image once, not once per lane. Still check every
+        // lane's pool and the shared cleanup latch on every health request.
+        let runtime = self.python.runtime().await?;
+        runtime
+            .check_images(&[
+                self.python.image.as_ref(),
+                self.numpy.image.as_ref(),
+                self.torch.image.as_ref(),
+            ])
+            .await?;
         for lane in [&self.python, &self.numpy, &self.torch] {
-            lane.check_runtime().await?;
             if lane.stats().await["warm_disabled"].as_bool() != Some(false) {
                 return Err(EngineError::Infrastructure);
             }
         }
-        Ok(())
+        runtime.require_clean()
     }
 
     pub async fn stats(&self) -> serde_json::Value {
@@ -681,6 +731,10 @@ struct PoolState {
     pending: usize,
     closed: bool,
     cleanup_failed: bool,
+    prepare_completed: u64,
+    prepare_failed: u64,
+    prepare_total_ms: u64,
+    prepare_max_ms: u64,
 }
 
 #[derive(Debug)]
@@ -691,6 +745,8 @@ struct WarmPool {
     profile: RuntimeProfile,
     ml_preload: bool,
     target: usize,
+    refill_limit: usize,
+    prepare_slots: Semaphore,
     state: Mutex<PoolState>,
     changed: Notify,
 }
@@ -712,33 +768,54 @@ impl WarmPool {
         for _ in 0..needed {
             let pool = self.clone();
             tokio::spawn(async move {
-                let result = prepare_warm(
-                    &pool.runtime,
-                    &pool.image,
-                    pool.memory_mib,
-                    pool.profile,
-                    pool.ml_preload,
-                )
-                .await;
+                // Reservations waiting for a refill slot count toward the
+                // original standby bound. They never open additional containers.
+                let preparation = match pool.prepare_slots.acquire().await {
+                    Ok(_permit) => {
+                        if pool.state.lock().await.closed {
+                            None
+                        } else {
+                            let started = Instant::now();
+                            let result = prepare_warm(
+                                &pool.runtime,
+                                &pool.image,
+                                pool.memory_mib,
+                                pool.profile,
+                                pool.ml_preload,
+                            )
+                            .await;
+                            Some((result, millis(started.elapsed())))
+                        }
+                    }
+                    Err(_) => Some((Err(WarmPrepareError::Unavailable), 0)),
+                };
                 let mut state = pool.state.lock().await;
-                match result {
-                    Ok(prepared) if !state.closed => state.ready.push(prepared),
-                    Ok(prepared) => {
-                        drop(state);
-                        let failed = dispose(&pool.runtime, prepared).await.is_err();
-                        state = pool.state.lock().await;
-                        state.cleanup_failed |= failed;
+                if let Some((result, duration_ms)) = preparation {
+                    state.prepare_completed = state.prepare_completed.saturating_add(1);
+                    state.prepare_total_ms = state.prepare_total_ms.saturating_add(duration_ms);
+                    state.prepare_max_ms = state.prepare_max_ms.max(duration_ms);
+                    if result.is_err() {
+                        state.prepare_failed = state.prepare_failed.saturating_add(1);
                     }
-                    Err(WarmPrepareError::Unavailable) => {
-                        tracing::warn!(ml_preload = pool.ml_preload, "warm preparation failed")
-                    }
-                    Err(WarmPrepareError::CleanupUncertain) => {
-                        // Stop creating standby containers after uncertain cleanup.
-                        state.closed = true;
-                        state.cleanup_failed = true;
-                        tracing::error!(
-                            "warm preparation cleanup uncertain; pool replenishment disabled"
-                        );
+                    match result {
+                        Ok(prepared) if !state.closed => state.ready.push(prepared),
+                        Ok(prepared) => {
+                            drop(state);
+                            let failed = dispose(&pool.runtime, prepared).await.is_err();
+                            state = pool.state.lock().await;
+                            state.cleanup_failed |= failed;
+                        }
+                        Err(WarmPrepareError::Unavailable) => {
+                            tracing::warn!(ml_preload = pool.ml_preload, "warm preparation failed")
+                        }
+                        Err(WarmPrepareError::CleanupUncertain) => {
+                            // Stop creating standby containers after uncertain cleanup.
+                            state.closed = true;
+                            state.cleanup_failed = true;
+                            tracing::error!(
+                                "warm preparation cleanup uncertain; pool replenishment disabled"
+                            );
+                        }
                     }
                 }
                 state.pending -= 1;
@@ -1070,15 +1147,20 @@ impl DockerRuntime {
     }
 
     async fn verify_container_runtime(&self, name: &str) -> Result<(), EngineError> {
-        // Query the trusted daemon, not the guest. A configured runtime must
-        // not silently fall back to a different runtime.
-        let actual =
-            control(
+        // Query the trusted daemon, not the guest. Never infer the runtime from
+        // the launch request or downgrade to a different control transport.
+        let actual = if let Some(api) = &self.api {
+            let info = api_call(api.inspect_container(name, None)).await?;
+            info.host_config.and_then(|config| config.runtime)
+        } else {
+            let value = control(
                 self.command()
                     .args(["inspect", "--format", "{{.HostConfig.Runtime}}", name]),
             )
             .await?;
-        if actual.trim() != self.sandbox.name() {
+            Some(value.trim().to_owned())
+        };
+        if actual.as_deref() != Some(self.sandbox.name()) {
             tracing::error!(
                 requested = self.sandbox.name(),
                 "container runtime mismatch"
@@ -1089,41 +1171,41 @@ impl DockerRuntime {
     }
 
     async fn check(&self, image: &str) -> Result<(), EngineError> {
+        self.check_images(&[image]).await
+    }
+
+    async fn check_images(&self, images: &[&str]) -> Result<(), EngineError> {
         self.require_clean()?;
-        if self.sandbox == SandboxRuntime::Runsc && !pinned_image(image) {
+        if self.sandbox == SandboxRuntime::Runsc && images.iter().any(|image| !pinned_image(image)) {
             return Err(EngineError::Invalid(
                 "runsc requires immutable local image IDs or repository digests",
             ));
         }
-        // Preserve the v0.2 capability check using the pinned CLI endpoint.
-        let capabilities = control(self.command().args(["info", "--format", "{{json .}}"])).await?;
-        let info: serde_json::Value =
-            serde_json::from_str(&capabilities).map_err(|_| EngineError::Infrastructure)?;
-        let enabled =
-            |field: &str| info.get(field).and_then(serde_json::Value::as_bool) == Some(true);
-        if info.get("OSType").and_then(serde_json::Value::as_str) != Some("linux")
-            || !enabled("MemoryLimit")
-            || !enabled("SwapLimit")
-            || !(enabled("CpuCfsQuota") || enabled("CPUCfsQuota"))
-            || !enabled("PidsLimit")
-        {
-            tracing::error!(
-                "Linux Docker with memory, swap, CPU and PID limit support is required"
-            );
-            return Err(EngineError::Infrastructure);
+        // API mode uses the same pinned daemon and timeout, without launching
+        // a subprocess. CLI mode remains a separate explicit diagnostic path.
+        let info = if let Some(api) = &self.api {
+            let info = api_call(api.info()).await?;
+            serde_json::to_value(info).map_err(|_| EngineError::Infrastructure)?
+        } else {
+            let capabilities =
+                control(self.command().args(["info", "--format", "{{json .}}"])).await?;
+            serde_json::from_str(&capabilities).map_err(|_| EngineError::Infrastructure)?
+        };
+        validate_daemon_info(&info, self.sandbox)?;
+        for (index, image) in images.iter().enumerate() {
+            if images[..index].contains(image) {
+                continue;
+            }
+            if let Some(api) = &self.api {
+                api_call(api.inspect_image(image)).await?;
+            } else {
+                control(self.command().args(["image", "inspect", *image])).await?;
+            }
         }
-        if !self.sandbox.registered(&info) {
-            tracing::error!(
-                runtime = self.sandbox.name(),
-                "required Docker sandbox runtime is not registered"
-            );
-            return Err(EngineError::Infrastructure);
-        }
-        control(self.command().args(["image", "inspect", image])).await?;
         if let Some(api) = &self.api {
             api_call(api.ping()).await?;
         }
-        Ok(())
+        self.require_clean()
     }
 
     async fn inspect_exit(&self, name: &str) -> Result<(i32, bool), EngineError> {
@@ -1172,6 +1254,31 @@ impl DockerRuntime {
         }
         result
     }
+}
+
+// Shared validation keeps API/CLI behavior identical and rejects absent fields.
+fn validate_daemon_info(
+    info: &serde_json::Value,
+    sandbox: SandboxRuntime,
+) -> Result<(), EngineError> {
+    let enabled = |field: &str| info.get(field).and_then(serde_json::Value::as_bool) == Some(true);
+    if info.get("OSType").and_then(serde_json::Value::as_str) != Some("linux")
+        || !enabled("MemoryLimit")
+        || !enabled("SwapLimit")
+        || !(enabled("CpuCfsQuota") || enabled("CPUCfsQuota"))
+        || !enabled("PidsLimit")
+    {
+        tracing::error!("Linux Docker with memory, swap, CPU and PID limit support is required");
+        return Err(EngineError::Infrastructure);
+    }
+    if !sandbox.registered(info) {
+        tracing::error!(
+            runtime = sandbox.name(),
+            "required Docker sandbox runtime is not registered"
+        );
+        return Err(EngineError::Infrastructure);
+    }
+    Ok(())
 }
 
 async fn api_call<T>(
@@ -1374,6 +1481,41 @@ async fn run_attached(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daemon_capabilities_fail_closed_in_both_transports() {
+        let mut info = serde_json::json!({
+            "OSType":"linux", "MemoryLimit":true, "SwapLimit":true,
+            "CpuCfsQuota":true, "PidsLimit":true,
+            "Runtimes":{"runc":{}, "runsc":{}}
+        });
+        assert!(validate_daemon_info(&info, SandboxRuntime::Runsc).is_ok());
+        // Exercise the actual Bollard model serialization as used in API mode.
+        let native: bollard::models::SystemInfo = serde_json::from_value(info.clone()).unwrap();
+        let native = serde_json::to_value(native).unwrap();
+        assert!(validate_daemon_info(&native, SandboxRuntime::Runsc).is_ok());
+        for key in ["MemoryLimit", "SwapLimit", "CpuCfsQuota", "PidsLimit"] {
+            let mut broken = info.clone();
+            broken[key] = serde_json::Value::Null;
+            assert!(validate_daemon_info(&broken, SandboxRuntime::Runsc).is_err());
+        }
+        info["Runtimes"] = serde_json::json!({"runc":{}});
+        assert!(validate_daemon_info(&info, SandboxRuntime::Runsc).is_err());
+    }
+
+    #[test]
+    fn refill_configuration_is_bounded() {
+        for limit in [0, 17] {
+            assert!(Engine::new("python:3.11-slim".into(), 1, 0)
+                .unwrap()
+                .with_refill_limit(limit)
+                .is_err());
+        }
+        assert!(Engine::new("python:3.11-slim".into(), 1, 0)
+            .unwrap()
+            .with_refill_limit(1)
+            .is_ok());
+    }
 
     #[test]
     fn runtime_selection_and_digest_validation() {
