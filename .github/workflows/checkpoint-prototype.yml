@@ -85,12 +85,22 @@ jobs:
           sudo chown root:root "$state/private/rootfs"
           sudo chmod 0755 "$state/private/rootfs"
           sudo install -m0755 scripts/checkpoint_launcher.py "$state/private/launcher.py"
+          # Keep the verified binary outside any runner-writable directory.
+          sudo install -o root -g root -m0755 /usr/local/bin/runsc "$state/private/runsc"
           image="$(docker image inspect --format '{{.Id}}' ryu-checkpoint-test)"
           broker= api=
+          stop_broker() {
+            if sudo test -f "$state/private/launcher.pid"; then
+              sudo kill -TERM "$(sudo cat "$state/private/launcher.pid")"
+            else
+              sudo kill -TERM "$broker"
+            fi
+            wait "$broker"
+          }
           cleanup() {
             set +e
             if [ -n "$api" ]; then kill -INT "$api" 2>/dev/null; wait "$api"; fi
-            if [ -n "$broker" ]; then sudo kill -TERM "$broker" 2>/dev/null; wait "$broker"; fi
+            if [ -n "$broker" ]; then stop_broker 2>/dev/null; fi
             cat "$RUNNER_TEMP/ryu-checkpoint-broker.log" 2>/dev/null
             cat "$RUNNER_TEMP/ryu-checkpoint-api.log" 2>/dev/null
             sudo rm -rf --one-file-system -- "$state"
@@ -118,8 +128,7 @@ jobs:
           kill -INT "$api"
           wait "$api"
           api=
-          sudo kill -TERM "$broker"
-          wait "$broker"
+          stop_broker
           broker=
           grep CHECKPOINT_LAUNCHER_CLEANUP_OK "$RUNNER_TEMP/ryu-checkpoint-broker.log"
           sudo rm -rf --one-file-system -- "$state"

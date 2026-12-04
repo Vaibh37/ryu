@@ -74,7 +74,8 @@ impl CheckpointEngine {
     }
 
     pub async fn check_runtime(&self) -> Result<(), EngineError> {
-        let reply = self.rpc(Request::Health).await?;
+        let reply = timeout(Duration::from_secs(5), self.rpc(Request::Health)).await
+            .map_err(|_| EngineError::Infrastructure)??;
         if reply.status == "ok" && reply.result.is_none() { Ok(()) } else { Err(EngineError::Infrastructure) }
     }
 

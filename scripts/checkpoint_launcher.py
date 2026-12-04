@@ -21,7 +21,7 @@ import threading
 import time
 import uuid
 
-RUNSC = "/usr/local/bin/runsc"
+PINNED_RUNSC_VERSION = "runsc version release-20261123.2"
 HOST_ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}
 ENV = [
     "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/tmp", "XDG_CACHE_HOME=/tmp/.cache",
@@ -262,7 +262,11 @@ class Launcher:
         self.work = self.private/"work"
         self.work.mkdir(mode=0o700)
         self.snapshot = self.work/"snapshot"
-        self.prefix = [RUNSC,"--root",str(self.work/"runtime"),"--network=none",
+        self.runsc = trusted_path(self.private/"runsc")
+        version = subprocess.check_output([str(self.runsc),"--version"],env=HOST_ENV,timeout=5,text=True)
+        if version.splitlines()[0].strip()!=PINNED_RUNSC_VERSION:
+            raise RuntimeError("unverified gVisor release")
+        self.prefix = [str(self.runsc),"--root",str(self.work/"runtime"),"--network=none",
                        "--restore-spec-validation=enforce","--log=/dev/null"]
         self.jobs = threading.BoundedSemaphore(workers)
         self.fault = threading.Event()
@@ -449,7 +453,6 @@ class Launcher:
 
 def serve(args):
     state=trusted_path(args.state)
-    trusted_path(Path(RUNSC))
     if os.geteuid()!=0 or args.client_uid<=0 or args.client_gid<0 or not 1<=args.workers<=4:
         raise ValueError("root launcher and non-root authorized UID, 1–4 workers required")
     if not re.fullmatch(r"sha256:[a-f0-9]{64}",args.image_id):
@@ -500,6 +503,7 @@ def serve(args):
                 except Exception as e:
                     # Keep the API error generic; operator diagnostics never
                     # include source code, user stdin or the service token.
+                    launch.fault.set()
                     print("CHECKPOINT_FAILURE",type(e).__name__,str(e)[:200],flush=True)
                     send(conn,"unavailable")
                 else:
@@ -514,6 +518,7 @@ def serve(args):
             with lock:
                 threads.discard(threading.current_thread())
 
+    (launch.private/"launcher.pid").write_text(str(os.getpid()))
     print("CHECKPOINT_LAUNCHER_READY",args.image_id,flush=True)
     try:
         while not stop.is_set():
