@@ -23,7 +23,13 @@ def call(path,body=None,auth=True,timeout=110):
         with urllib.request.urlopen(req,timeout=timeout) as r:
             return r.status,json.load(r)
     except urllib.error.HTTPError as e:
-        return e.code,json.load(e)
+        # Axum's extractor rejections may be plain text; preserve status.
+        raw=e.read(8192)
+        try:
+            detail=json.loads(raw)
+        except (ValueError,UnicodeError):
+            detail={"error":raw.decode("utf-8","replace")}
+        return e.code,detail
 
 
 def execute(code,stdin="",timeout=3000,memory=1024):
