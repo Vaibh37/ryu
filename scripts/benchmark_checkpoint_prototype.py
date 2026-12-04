@@ -26,7 +26,7 @@ while not (p/'go').exists():
     time.sleep(.01)
 task = (p/'go').read_text()
 if task == 'attention':
-    q = torch.tensor([[1., 0.], [0., 1.]])
+    q = torch.tensor([[[[1., 0.], [0., 1.]]]])
     result = float(torch.nn.functional.scaled_dot_product_attention(q, q, q).sum())
 elif task == 'autograd':
     x = torch.tensor([1.,2.,3.], requires_grad=True)
@@ -61,7 +61,7 @@ def run(args, *, cwd=None, capture=False, timeout=60):
 
 def summary(samples):
     return {"samples": len(samples), "p50_ms": round(statistics.median(samples), 2),
-            "p95_ms": round(sorted(samples)[int(.95*(len(samples)-1))], 2),
+            "p95_ms": round(sorted(samples)[__import__('math').ceil(.95*len(samples))-1], 2),
             "mean_ms": round(statistics.mean(samples), 2),
             "min_ms": round(min(samples), 2), "max_ms": round(max(samples), 2)}
 
