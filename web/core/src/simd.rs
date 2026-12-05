@@ -43,6 +43,13 @@ fn pack(a:&[f64],b:&[f64],m:usize,k:usize,n:usize,transposed:bool,panels:&mut Pa
     }
 }
 
+// 0.5 measurements showed that packing overhead dominates medium training
+// shapes. Restrict it to large square/rectangular work; this threshold is
+// intentionally conservative, not a universal optimal cutoff.
+pub(super) fn packing_eligible(m:usize,k:usize,n:usize)->bool{
+    !cfg!(feature="previous-packing")&&m>=64&&k>=64&&n>=64&&m*k*n>=4_194_304
+}
+
 pub(super) fn accumulate<const REDUCE_FIRST:bool>(a:&[f64],b:&[f64],c:&mut [f64],m:usize,k:usize,n:usize,transposed:bool,_panels:&mut Panels){
     assert_eq!(a.len(),m*k);
     assert_eq!(b.len(),k*n);
@@ -51,7 +58,7 @@ pub(super) fn accumulate<const REDUCE_FIRST:bool>(a:&[f64],b:&[f64],c:&mut [f64]
     let tiled_m=m/4*4;
     let tiled_n=n/4*4;
     #[cfg(not(feature="previous-packing"))]
-    if m>=16&&k>=16&&n>=16&&m*k*n>=65_536{
+    if packing_eligible(m,k,n){
         pack(a,b,m,k,n,transposed,_panels);
         tiles::<REDUCE_FIRST,true>(&_panels.a,&_panels.b,c,m,k,n,row,depth,tiled_m,tiled_n);
     }else{

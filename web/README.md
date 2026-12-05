@@ -209,9 +209,10 @@ Large-enough SIMD128 matmuls pack full four-row and four-column groups in
 reduction-major order. This avoids strided panel reads and address
 multiplication inside the 4×4 register tile. The same kernel serves forward,
 left and right gradients; scalar tails read the original layout. Packing
-is used only when all dimensions are at least 16 and the matmul work is at
-least 65,536. Eager scratch is reused for the lifetime of the one-shot worker;
-compiled scratch is reserved before training. Each of the two panel buffers
+is used only when all dimensions are at least 64 and the matmul work is at
+least 4,194,304. This conservative cutoff follows the controlled 0.5 results:
+packing was beneficial for large matrices but hurt medium training shapes. Eager scratch is reused for the lifetime of the one-shot worker;
+compiled scratch is reserved before training only when the captured operations need it. Each of the two panel buffers
 and the transpose buffer is individually bounded by MAX_ELEMENTS (262,144
 float64 values, 2 MiB each); the graph's live value counter excludes scratch.
 No relaxed arithmetic or reordered reduction is used.

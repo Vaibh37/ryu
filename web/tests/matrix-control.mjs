@@ -31,7 +31,7 @@ const kernels={
   matmul128:forward(128),matmul256:forward(256),
   gradient128:gradient(128),gradient256:gradient(256),
   rectangular(w){
-    const a=make(w,129,97,false,17),b=make(w,97,127,false,31);
+    const a=make(w,129,193,false,17),b=make(w,193,169,false,31);
     return()=>{const t=w.begin_scope();w.binary(4,a,b);w.end_scope(t);};
   },
 

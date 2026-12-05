@@ -62,7 +62,22 @@ impl MatrixScratch{
         let max_size=_nodes.iter().enumerate().filter_map(|(i,node)|{
             if _active[i]{
                 if let Op::Matmul(a,b)=node.op{
-                    return Some(_nodes[a].data.len().max(_nodes[b].data.len()).max(node.data.len()));
+                    let (lhs,rhs)=(&_nodes[a],&_nodes[b]);
+                    if simd::packing_eligible(lhs.shape.d0,lhs.shape.d1,rhs.shape.d1){
+                        return Some(lhs.data.len().max(rhs.data.len()).max(node.data.len()));
+                    }
+                }
+            }
+            None
+        }).max().unwrap_or(0);
+        #[cfg(all(target_arch="wasm32",target_feature="simd128",not(feature="legacy-matrix"),not(feature="previous-gradients")))]
+        let max_transpose=_nodes.iter().enumerate().filter_map(|(i,node)|{
+            if _active[i]{
+                if let Op::Matmul(a,b)=node.op{
+                    let (lhs,rhs)=(&_nodes[a],&_nodes[b]);
+                    if lhs.requires_grad&&lhs.shape.d0>=4&&lhs.shape.d1>=4&&rhs.shape.d1>=4{
+                        return Some(rhs.data.len());
+                    }
                 }
             }
             None
@@ -70,7 +85,7 @@ impl MatrixScratch{
         Self{
             #[cfg(all(target_arch="wasm32",target_feature="simd128",not(feature="legacy-matrix")))] panels:simd::Panels::with_capacity(max_size),
             #[cfg(all(target_arch="wasm32",target_feature="simd128",not(feature="legacy-matrix"),not(feature="previous-gradients")))]
-            transpose:Vec::with_capacity(max_size),
+            transpose:Vec::with_capacity(max_transpose),
         }
     }
 }
