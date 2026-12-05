@@ -8,42 +8,49 @@ const fetchAsset = async (name, bytes = false) => {
   if (!response.ok) throw new Error(`Asset unavailable: ${name}`);
   return bytes ? response.arrayBuffer() : response.text();
 };
-let started = false;
+let state = "idle", py, output = "", truncated = false;
+const append = line => {
+  if (truncated) return;
+  const rest = MAX_OUTPUT - output.length;
+  if (line.length + 1 > rest) {
+    output += line.slice(0, rest);
+    truncated = true;
+  } else output += line + "\n";
+};
+function fail(error) {
+  state = "finished";
+  self.postMessage({type:"result",ok:false,output,truncated,error:String(error?.message??error).slice(0,4096)});
+}
 self.onmessage = async ({data}) => {
-  if (started) return;
-  started = true;
-  const begin = performance.now();
-  let output = "", truncated = false;
-  const append = line => {
-    if (truncated) return;
-    const rest = MAX_OUTPUT - output.length;
-    if (line.length + 1 > rest) {
-      output += line.slice(0, rest);
-      truncated = true;
-    } else output += line + "\n";
-  };
-  try {
-    if (!data || typeof data.code !== "string" || data.code.length > MAX_CODE) {
-      throw new Error("Invalid code or code size exceeds limit");
-    }
-    const [core, facade, py] = await Promise.all([
-      selectWasm(name => fetchAsset(name, true)), fetchAsset("./ryu_torch.py"),
-      loadPyodide({indexURL: new URL("./vendor/pyodide/", import.meta.url).href})
-    ]);
-    const [native] = await Promise.all([createEngine(core.bytes), py.loadPackage("numpy")]);
-    py.registerJsModule("_ryu_native", native);
-    py.FS.writeFile("/ryu_torch.py", facade);
-    py.runPython("import sys; sys.path.insert(0, '/')");
-    py.setStdout({batched: append});
-    py.setStderr({batched: append});
-    const initialized = performance.now();
-    self.postMessage({type: "ready", initMs: initialized - begin, backend:core.backend});
-    // Demo only: fresh isolated worker + no credentials, not a security boundary
-    // for potentially hostile submissions. Python-to-JS remains available.
-    const result = await py.runPythonAsync(data.code);
-    if (result?.destroy) result.destroy();
-    self.postMessage({type:"result", ok: true, output, truncated, runMs:performance.now()-initialized});
-  } catch (error) {
-    self.postMessage({type: "result", ok: false, output, truncated, error: String(error?.message ?? error).slice(0, 4096)});
+  if (data?.type === "prepare" && state === "idle") {
+    state = "preparing";
+    const begin = performance.now();
+    try {
+      const [core, facade, runtime] = await Promise.all([
+        selectWasm(name => fetchAsset(name,true)),fetchAsset("./ryu_torch.py"),
+        loadPyodide({indexURL:new URL("./vendor/pyodide/",import.meta.url).href})
+      ]);
+      py = runtime;
+      const [native] = await Promise.all([createEngine(core.bytes),py.loadPackage("numpy")]);
+      py.registerJsModule("_ryu_native",native);
+      py.FS.writeFile("/ryu_torch.py",facade);
+      py.runPython("import sys; sys.path.insert(0, '/')");
+      py.setStdout({batched:append}); py.setStderr({batched:append});
+      state = "ready";
+      self.postMessage({type:"ready",initMs:performance.now()-begin,backend:core.backend});
+    } catch(error) { fail(error); }
+    return;
   }
+  if (data?.type !== "execute" || state !== "ready") return;
+  // A prepared worker is consumed exactly once. It never executes user code
+  // before being claimed and is destroyed after the result, error or timeout.
+  state = "running";
+  const started = performance.now();
+  try {
+    if (typeof data.code !== "string" || data.code.length > MAX_CODE) throw new Error("Invalid code or code size exceeds limit");
+    const result=await py.runPythonAsync(data.code);
+    if(result?.destroy)result.destroy();
+    state="finished";
+    self.postMessage({type:"result",ok:true,output,truncated,runMs:performance.now()-started});
+  } catch(error) { fail(error); }
 };

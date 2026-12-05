@@ -1,10 +1,14 @@
 """EXPERIMENTAL PyTorch-style educational subset backed by Ryū Rust/WASM.
 This is not PyTorch. CPU f64 only; scalar/vector/matrix, no full broadcasting,
-in-place updates, dtype/device, indexing, nn.Module, optimizers or native wheels.
+dtype/device, indexing, nn.Module, torch.optim or native wheels.
+Scoped educational SGD is provided; general in-place updates are not.
 """
 from array import array
 from itertools import chain
-from _ryu_native import create, binary, unary, shape, copy_values, item, gradient, requires_grad, backward
+from contextlib import contextmanager
+from _ryu_native import (create, binary, unary, shape, copy_values, item,
+                         gradient, requires_grad, backward, begin_scope, end_scope,
+                         sgd_step as _sgd_step, live_nodes, live_values)
 
 MAX_ELEMENTS = 262_144
 
@@ -108,7 +112,7 @@ class Tensor:
         a, b = self._shape, other._shape
         dims = None
         if a is not None and b is not None:
-            dims = (a[0], b[1]) if code == 4 else (b if not a else a)
+            dims = (a[0], b[1]) if code == 4 else (b if len(b) > len(a) else a)
         return Tensor._from_handle(handle, dims)
 
     def _unary(self, code):
@@ -145,3 +149,24 @@ def relu(a): return a.relu()
 def sigmoid(a): return a.sigmoid()
 def sum(a): return a.sum()
 def mean(a): return a.mean()
+
+@contextmanager
+def graph_scope():
+    """Release tensors created in this scope on exit; persistent leaves survive."""
+    token = begin_scope()
+    try:
+        yield
+    finally:
+        end_scope(token)
+
+
+def sgd_step(lr):
+    """Atomically update all surviving leaves with gradients, then clear gradients."""
+    if isinstance(lr, bool) or not isinstance(lr, (int, float)):
+        raise TypeError("learning rate must be a real number")
+    return _sgd_step(float(lr))
+
+
+def graph_stats():
+    """Live tensor and value counts (not total browser memory)."""
+    return {"nodes": live_nodes(), "values": live_values()}

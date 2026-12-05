@@ -14,9 +14,12 @@ rng = np.random.default_rng(20261205)
 if CASE == "mse":
     X = rng.normal(size=8192); Y = rng.normal(size=8192)
     reference = np.mean((X - Y) ** 2)
-elif CASE == "matmul":
+elif CASE in ("matmul", "matmul_backward"):
     X = rng.normal(size=(128,128)); Y = rng.normal(size=(128,128))
     reference = X @ Y
+    if CASE == "matmul_backward":
+        G = np.ones((128,128), dtype=np.float64)/(128*128)
+        reference = (np.mean(reference), G @ Y.T, X.T @ G)
 elif CASE == "sigmoid_backward":
     X = rng.normal(size=4096); Y = rng.uniform(size=4096)
     S = 1 / (1 + np.exp(-X)); D = S - Y
@@ -28,8 +31,13 @@ samples = []
 for i in range(18):
     start = time.perf_counter()
     if ENGINE == "ryu":
-        a = torch.tensor(xx, requires_grad=CASE == "sigmoid_backward")
-        b = torch.tensor(yy)
+        # Only new backward case needs scopes because gradient snapshots
+        # increase live data above the 1M-element budget over 18 samples.
+        if CASE == "matmul_backward":
+            scope = torch.graph_scope()
+            scope.__enter__()
+        a = torch.tensor(xx, requires_grad=CASE in ("sigmoid_backward","matmul_backward"))
+        b = torch.tensor(yy, requires_grad=CASE == "matmul_backward")
     else:
         a = np.array(xx, dtype=np.float64); b = np.array(yy, dtype=np.float64)
     ready = time.perf_counter()
@@ -38,6 +46,13 @@ for i in range(18):
         result = (d*d).mean()
     elif CASE == "matmul":
         result = a @ b
+    elif CASE == "matmul_backward":
+        loss = (a @ b).mean()
+        if ENGINE == "ryu":
+            loss.backward()
+        else:
+            g = np.ones((128,128), dtype=np.float64)/(128*128)
+            ga,gb = g @ b.T, a.T @ g
     elif ENGINE == "ryu":
         s = a.sigmoid(); d = s-b
         loss = (d*d).mean()
@@ -51,6 +66,10 @@ for i in range(18):
         value = result.item()
     elif CASE == "matmul":
         value = (result.numpy() if ENGINE == "ryu" else result) if array_io else result.tolist()
+    elif CASE == "matmul_backward":
+        value = (loss.item(), a.grad.numpy(), b.grad.numpy()) if ENGINE == "ryu" else (loss.item(),ga,gb)
+        if ENGINE == "ryu":
+            scope.__exit__(None,None,None)
     elif ENGINE == "ryu":
         g = a.grad
         value = (loss.item(), g.numpy() if array_io else g.tolist())
@@ -59,7 +78,10 @@ for i in range(18):
     ended = time.perf_counter()
 
     # Verification deliberately excluded from the timings.
-    if CASE == "sigmoid_backward":
+    if CASE == "matmul_backward":
+        for v, ref in zip(value,reference):
+            assert np.allclose(v,ref,rtol=1e-10,atol=1e-12)
+    elif CASE == "sigmoid_backward":
         assert np.allclose(value[0], reference[0], rtol=1e-10, atol=1e-12)
         assert np.allclose(value[1], reference[1], rtol=1e-10, atol=1e-12)
     else:

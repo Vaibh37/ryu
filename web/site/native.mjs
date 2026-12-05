@@ -1,7 +1,7 @@
 // Bound, synchronous binary bridge between the independent Python and Ryū
 // WebAssembly memories. No live Rust memory view escapes a bridge call.
 const ERRORS = [null, "invalid tensor handle", "unsupported tensor shape", "tensor budget exceeded",
-  "non-finite input or result", "tensor does not require gradients", "unsupported operation", "invalid input"];
+  "non-finite input or result", "tensor does not require gradients", "unsupported operation", "invalid input", "invalid graph scope", "optimizer requires reclaimed graph"];
 const MAX_ELEMENTS = 262144;
 function withF64Buffer(value, n, writable, fn) {
   if (value instanceof Float64Array) {
@@ -76,5 +76,10 @@ export async function createEngine(bytes) {
     gradient: id => check(w.ryu_grad_tensor(id)),
     requires_grad: id => Boolean(check(w.ryu_requires_grad(id))),
     backward: id => check(w.ryu_backward(id)),
+    begin_scope: () => check(w.ryu_begin_scope()),
+    end_scope: token => check(w.ryu_end_scope(token)),
+    sgd_step: lr => check(w.ryu_sgd_step(lr)),
+    live_nodes: () => check(w.ryu_live_nodes()),
+    live_values: () => check(w.ryu_live_values()),
   });
 }

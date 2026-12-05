@@ -11,14 +11,15 @@ untouched. Preview runs consume the user's browser compute, not cloud CPUs.
 - A dependency-free Rust tensor graph compiled to WebAssembly, CPU f64
   (not PyTorch's default float32).
 - Scalars, nonempty vectors and rectangular matrices; identical-shape
-  elementwise add/subtract/multiply or scalar broadcasting; 2-D matmul.
+  elementwise add/subtract/multiply, scalar and row-bias broadcasting; 2-D matmul.
 - Sum/mean across all elements, ReLU, sigmoid, scalar backward;
   repeated backward accumulates leaf gradients.
 - Python/NumPy through pinned Pyodide, with an explicit educational Python
   module `ryu_torch`. Use `import ryu_torch as torch` in this lab; it is not
   `import torch`. Unsupported ops, shapes and budgets fail visibly.
 - Fresh Web Worker and Wasm graph per run, execution timeout/cancel, output
-  limit and static local demo. No persistent cross-run Python interpreter.
+  limit and static local demo. Optional one-shot prewarm on editor interaction;
+  no persistent cross-run Python interpreter.
 - Native Rust tests, direct WASM ABI tests, and real Chromium browser tests.
 
 ## Build locally
@@ -55,7 +56,7 @@ print(y.item(), x.grad.tolist())  # 14.0 [2.0, 4.0, 6.0]
 ## What this does NOT claim
 
 No full PyTorch, GPU/WebGPU, arbitrary broadcasting, dtype/device support,
-axis reductions, optimizer API, general neural-network layer coverage or
+axis reductions, full PyTorch optimizer API, general neural-network layer coverage or
 official hidden-fixture grading yet. The worker timeout is not a rigorous
 memory/time/capability sandbox for hostile Python: Pyodide includes JS access,
 and a worker on an origin can access same-origin resources. Keep this on a
@@ -71,7 +72,7 @@ independent review. Keep official grading server-side. Benchmark comparable
 workloads against existing Pyodide/WASI before claiming speedups; cold bootstrap
 and Python bridge overhead must be separately measured.
 
-Next research gates: bulk data transfer and numerical parity with actual
+Next research gates: numerical parity with actual
 PyTorch; WebGPU prototype (feature-detected, honest CPU fallback); more
 autograd operators; and a TenseiCode public-fixture-only preview behind a
 separate opt-in until independent review.
@@ -86,6 +87,7 @@ measure 15 repetitions. Both paths take identical Python lists and return
 Python scalars/lists; kernel-only and full list-to-result timing are separate.
 The original three list-based workloads are retained; an additional three use
 contiguous ndarray inputs and independent scalar/ndarray results in both engines.
+A seventh case measures 128×128 matmul plus both input gradients.
 Every output is checked against NumPy. Five new-context starts per engine
 measure time until ready (local static HTTP, not internet download speed).
 The CI run records raw samples, p50/p95 and machine/browser metadata. This
@@ -103,3 +105,34 @@ snapshot is cloned directly in the Rust graph instead of serialized twice.
 The Rust tensor loops use contiguous rows and scalar/same-shape specializations.
 Builds include SIMD128 and scalar modules; the worker validates the SIMD
 module and falls back to scalar on unsupported browsers. Both ABIs are tested.
+
+### Scoped training and one-shot prewarm
+
+A tensor graph now supports repeated training with bounded live values.
+Create persistent inputs and trainable leaves before entering a scope, then:
+
+```python
+for epoch in range(1000):
+    with torch.graph_scope():
+        prediction = X @ W + bias
+        error = prediction - Y
+        loss = (error * error).mean()
+        loss.backward()
+    torch.sgd_step(0.1)
+```
+
+Scope exit discards every newly created tensor; use .item(), .tolist() or
+.numpy() inside the scope if results must survive. Handles are monotonic and
+expired tensors cannot alias replacement tensors. SGD atomically updates all
+persistent leaves with gradients and clears those gradients; it rejects a
+surviving computation tape. This is an educational optimizer, not torch.optim.
+Live nodes/values are measured via graph_stats(), not browser RSS. A demo
+trains XOR for 1,000 epochs with a fixed six-leaf persistent graph.
+Three independent training runs per engine compare outputs to the same
+NumPy analytical-gradient algorithm.
+
+The UI prepares at most one unused worker, skipping hidden tabs/low-memory
+devices; an unused worker expires after 30s. A claimed worker executes exactly
+once and is terminated. Cold initialization is still paid in advance; benchmark
+reports five separate prewarmed click-to-ready and click-to-result measurements.
+Use ?cold=1 for comparison with previous cold measurements.

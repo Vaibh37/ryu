@@ -47,8 +47,25 @@ for (const [kind,wasm] of [["scalar",scalar],["simd128",simd]]) {
   assert.deepEqual(values(t),[7,8,9]);
   assert.throws(()=>w.copy_values(t,proxy(new Float64Array(2))),/buffer/);
   assert.equal(releases,2);
+  const training=await createEngine(wasm);
+  const weight=training.create(0,1,1,true,new Float64Array([3]));
+  for(let i=0;i<1000;i++){
+    const token=training.begin_scope();
+    const loss=training.binary(3,weight,weight);
+    training.backward(loss);
+    assert.throws(()=>training.sgd_step(.1),/optimizer/);
+    training.end_scope(token);
+    assert.throws(()=>training.item(loss),/handle/);
+    assert.equal(training.sgd_step(.1),1);
+    assert.equal(training.live_nodes(),1);
+    assert.equal(training.live_values(),1);
+  }
+  assert(Math.abs(training.item(weight))<1e-10);
+  const outer=training.begin_scope(), inner=training.begin_scope();
+  assert.throws(()=>training.end_scope(outer),/scope/);
+  training.end_scope(inner);training.end_scope(outer);
   const fresh = await createEngine(wasm); assert.throws(()=>fresh.item(x),/handle/);
   for (let i=0;i<256;i++) fresh.create(0,1,1,false,new Float64Array([1]));
   assert.throws(()=>fresh.create(0,1,1,false,new Float64Array([1])),/budget/);
-  console.log("WASM_ABI_OK",kind,"binary transfer, forward, backward, snapshots, shape, limits, fresh instance");
+  console.log("WASM_ABI_OK",kind,"binary transfer, forward, backward, snapshots, shape, scoped training 1000 steps, limits, fresh instance");
 }

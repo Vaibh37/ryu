@@ -14,6 +14,26 @@ try {
   assert.match(ui,/loss: 14\.0/);
   assert.match(ui,/gradient: \[2\.0, 4\.0, 6\.0\]/);
   console.log("BROWSER_EDITOR_OK", await page.locator("#timing").textContent());
+  // Disable the UI's independent warm worker before API-only tests.
+  await page.goto("http://127.0.0.1:8765/?cold=1",{waitUntil:"load"});
+  const warm = await page.evaluate(async()=>{
+    const {prepareRunner}=await import("./runner.mjs");
+    const p=prepareRunner({idleMs:60000});
+    const end=performance.now()+60000;
+    while(p.state==="preparing" && performance.now()<end)await new Promise(r=>setTimeout(r,20));
+    if(p.state!=="ready")throw new Error("prewarm did not reach ready");
+    const first=p.run("prewarm_marker=123\nprint('warm ready')");
+    let secondRejected=false;
+    try{p.run("print('unexpected')");}catch{secondRejected=true;}
+    const result=await first.promise;
+    return {result,secondRejected,state:p.state};
+  });
+  assert.equal(warm.result.ok,true,JSON.stringify(warm));
+  assert.equal(warm.result.prewarmed,true);
+  assert.equal(warm.secondRejected,true);
+  assert.equal(warm.state,"closed");
+  assert.match(warm.result.output,/warm ready/);
+  console.log("BROWSER_PREWARM_OK",JSON.stringify({waitMs:warm.result.waitMs,runMs:warm.result.runMs,initMs:warm.result.initMs}));
   const execute = (code, opts={}) => page.evaluate(async ({code,opts})=>{
     const {runCode}=await import("./runner.mjs");
     return await runCode(code,opts).promise;
@@ -73,13 +93,20 @@ for bad in ([True,1],["1"],[float("nan")],[float("inf")],np.array([True]),np.arr
         pass
     else:
         raise AssertionError("invalid input accepted")
+# Rectangular matrix gradients versus analytical NumPy reference.
+rng = np.random.default_rng(42)
+aa = rng.normal(size=(11,7)); bb = rng.normal(size=(7,9))
+A = torch.tensor(aa, requires_grad=True); B = torch.tensor(bb, requires_grad=True)
+L = (A @ B).sum(); L.backward()
+assert np.allclose(A.grad.numpy(), np.ones((11,9)) @ bb.T, rtol=1e-10)
+assert np.allclose(B.grad.numpy(), aa.T @ np.ones((11,9)), rtol=1e-10)
 print("NUMPY_AND_AUTOGRAD_OK")
 `);
   assert.equal(ml.ok,true,JSON.stringify(ml)); assert.equal(ml.backend,"simd128"); assert.match(ml.output,/NUMPY_AND_AUTOGRAD_OK/);
   console.log("BROWSER_ML_OK",JSON.stringify({startupMs:ml.initMs,executionMs:ml.runMs,backend:ml.backend}));
   const err=await execute("import ryu_torch as t\nt.tensor([[1],[2,3]])");
   assert.equal(err.ok,false); assert.match(err.error,/Ragged/);
-  const isolated=await execute("assert 'x' not in globals()\nprint('fresh runtime')");
+  const isolated=await execute("assert 'x' not in globals() and 'prewarm_marker' not in globals()\nprint('fresh runtime')");
   assert.equal(isolated.ok,true,JSON.stringify(isolated)); assert.match(isolated.output,/fresh runtime/);
   const timed=await execute("while True: pass",{executionMs:100});
   assert.equal(timed.ok,false);assert.match(timed.error,/timed out/);
