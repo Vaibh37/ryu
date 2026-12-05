@@ -1,0 +1,90 @@
+name: Release supply-chain audit
+on:
+  push:
+    branches: [security/release-gates]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: release-audit-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  rustsec:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Audit locked Rust dependencies
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/release-audit" "$RUNNER_TEMP/cargo-audit"
+          archive="$RUNNER_TEMP/cargo-audit.tgz"
+          curl --fail --silent --show-error --location --retry 3 https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-gnu-v0.23.0.tgz -o "$archive"
+          echo "b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP/cargo-audit"
+          binary="$(find "$RUNNER_TEMP/cargo-audit" -type f -name cargo-audit -print -quit)"
+          test -n "$binary"
+          export PATH="$(dirname "$binary"):$PATH"
+          cargo audit --version
+          status=0
+          cargo audit --json --file "$GITHUB_WORKSPACE/Cargo.lock" >"$RUNNER_TEMP/release-audit/rustsec.json" || status=$?
+          jq -e 'if (.vulnerabilities | type != "object") then error("RustSec audit unavailable") else {vulnerabilities: .vulnerabilities, warnings: .warnings} end' "$RUNNER_TEMP/release-audit/rustsec.json"
+          test "$status" = 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rustsec-release-audit
+          path: ${{ runner.temp }}/release-audit
+  runtime-images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify pinned scanner and build the three fixture images
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/trivy" "$RUNNER_TEMP/image-audit"
+          cd "$RUNNER_TEMP/trivy"
+          base=https://github.com/aquasecurity/trivy/releases/download/v0.77.0
+          curl --fail --location --silent --show-error --retry 3 "$base/trivy_0.77.0_checksums.txt" -o checksums.txt
+          echo '8bae635124385ea8e63dfbf5308ea30df8de6326a01be38368360b67de65977a  checksums.txt' | sha256sum -c -
+          archive=trivy_0.77.0_Linux-64bit.tar.gz
+          curl --fail --location --silent --show-error --retry 3 "$base/$archive" -o "$archive"
+          awk -v f="$archive" '$2==f || $2=="*"f {print; found++} END {if(found!=1)exit 1}' checksums.txt | sha256sum -c -
+          tar -xzf "$archive" trivy
+          ./trivy --version
+          cd "$GITHUB_WORKSPACE"
+          docker pull python:3.11-slim
+          docker tag python:3.11-slim ryu-audit-python
+          docker build --pull -t ryu-audit-numpy runtimes/numpy
+          docker build --pull -t ryu-audit-ml runtimes/ml
+          docker image inspect python:3.11-slim ryu-audit-python ryu-audit-numpy ryu-audit-ml \
+            --format '{{json .}}' | jq -s 'map({Id,RepoTags,RepoDigests,Architecture,Os})' >"$RUNNER_TEMP/image-audit/images.json"
+      - name: Record complete vulnerability evidence and SBOMs; block high and critical findings
+        run: |
+          set -euo pipefail
+          trivy="$RUNNER_TEMP/trivy/trivy"
+          out="$RUNNER_TEMP/image-audit"
+          violations=0
+          for lane in python numpy ml; do
+            image="ryu-audit-$lane"
+            "$trivy" image --image-src docker --scanners vuln --format json --exit-code 0 \
+              --timeout 10m --output "$out/$lane-vulnerabilities.json" "$image"
+            jq -e 'if (.Results | type) != "array" then error("Missing scan results") else true end' "$out/$lane-vulnerabilities.json"
+            "$trivy" image --image-src docker --format cyclonedx --timeout 10m \
+              --output "$out/$lane-sbom.cdx.json" "$image"
+            high="$(jq '[.Results[] | .Vulnerabilities[]? | select(.Severity == "HIGH" or .Severity == "CRITICAL")] | length' "$out/$lane-vulnerabilities.json")"
+            echo "RYU_IMAGE_AUDIT $lane high_or_critical=$high"
+            jq '[.Results[] | .Vulnerabilities[]? | select(.Severity == "HIGH" or .Severity == "CRITICAL") | {VulnerabilityID,PkgName,InstalledVersion,FixedVersion,Severity}]' "$out/$lane-vulnerabilities.json"
+            if [ "$high" -ne 0 ]; then violations=1; fi
+          done
+          test "$violations" = 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: runtime-image-release-audit
+          path: ${{ runner.temp }}/image-audit
