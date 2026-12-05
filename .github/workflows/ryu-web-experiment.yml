@@ -29,6 +29,8 @@ jobs:
         run: |
           RUSTFLAGS="-C target-feature=-simd128" cargo build --locked --release --target wasm32-unknown-unknown --manifest-path web/core/Cargo.toml
           RUSTFLAGS="-C target-feature=+simd128" cargo build --locked --release --target wasm32-unknown-unknown --manifest-path web/core/Cargo.toml --target-dir web/core/target/simd
+      - name: Compile same-run matrix control
+        run: RUSTFLAGS="-C target-feature=+simd128" cargo build --locked --release --target wasm32-unknown-unknown --manifest-path web/core/Cargo.toml --target-dir web/core/target/legacy --features legacy-matrix
       - name: Stage pinned Pyodide and verified NumPy packages
         working-directory: web
         run: |
@@ -37,6 +39,8 @@ jobs:
           npx playwright install --with-deps chromium
       - name: Test WebAssembly ABI directly
         run: node web/tests/native.mjs
+      - name: A/B previous versus register-blocked matrix kernels
+        run: node web/tests/matrix-control.mjs
       - name: Actual Chromium Python, NumPy and Ryū graph
         run: |
           set -euo pipefail
@@ -64,7 +68,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ryu-web-benchmark-json
-          path: web/benchmark-results.json
+          path: |
+            web/benchmark-results.json
+            web/matrix-control-results.json
           if-no-files-found: error
           retention-days: 7
       - name: Package validated static demo

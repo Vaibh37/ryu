@@ -2,6 +2,8 @@
 //! No OS access, dependencies, native PyTorch or production security boundary.
 use std::cell::RefCell;
 mod plan;
+#[cfg(all(target_arch="wasm32",target_feature="simd128",not(feature="legacy-matrix")))]
+mod simd;
 
 const MAX_NODES: usize = 256;
 const MAX_ELEMENTS: usize = 262_144;
@@ -45,6 +47,11 @@ impl Shape {
 // within each output element remains unchanged.
 fn matmul_into(a:&[f64],b:&[f64],out:&mut [f64],m:usize,k:usize,n:usize) {
     out.fill(0.);
+    #[cfg(all(target_arch="wasm32",target_feature="simd128",not(feature="legacy-matrix")))]
+    if m>=4 && k>=4 && n>=4{
+        simd::accumulate(a,b,out,m,k,n,false);
+        return;
+    }
     let tiled=(m/4)*4;
     for (arows,crows) in a[..tiled*k].chunks_exact(4*k).zip(out[..tiled*n].chunks_exact_mut(4*n)){
         let (c0,rest)=crows.split_at_mut(n);
@@ -60,6 +67,21 @@ fn matmul_into(a:&[f64],b:&[f64],out:&mut [f64],m:usize,k:usize,n:usize) {
     for (arow,crow) in a[tiled*k..].chunks_exact(k).zip(out[tiled*n..].chunks_exact_mut(n)){
         for (&x,brow) in arow.iter().zip(b.chunks_exact(n)){
             for (v,&y) in crow.iter_mut().zip(brow){*v+=x*y;}
+        }
+    }
+}
+
+// dB=A^T*dC, accumulating onto an existing adjoint. The SIMD path reads
+// A with a logical transpose, avoiding a materialized transpose or copies.
+fn matmul_grad_b(a:&[f64],g:&[f64],db:&mut[f64],_m:usize,k:usize,n:usize){
+    #[cfg(all(target_arch="wasm32",target_feature="simd128",not(feature="legacy-matrix")))]
+    if k>=4 && _m>=4 && n>=4{
+        simd::accumulate(a,g,db,k,_m,n,true);
+        return;
+    }
+    for (arow,grow) in a.chunks_exact(k).zip(g.chunks_exact(n)){
+        for (&x,dbrow) in arow.iter().zip(db.chunks_exact_mut(n)){
+            for (d,&v) in dbrow.iter_mut().zip(grow){*d+=x*v;}
         }
     }
 }
@@ -262,11 +284,7 @@ impl Engine {
                     }
                     if rhs.requires_grad {
                         let db = adjoints[b].get_or_insert_with(|| vec![0.; k*n]);
-                        for (arow, grow) in lhs.data.chunks_exact(k).zip(g.chunks_exact(n)) {
-                            for (&x, dbrow) in arow.iter().zip(db.chunks_exact_mut(n)) {
-                                for (dv, &v) in dbrow.iter_mut().zip(grow) { *dv += x*v; }
-                            }
-                        }
+                        matmul_grad_b(&lhs.data,&g,db,m,k,n);
                     }
                 }
                 Op::Sum(a) | Op::Mean(a) => {

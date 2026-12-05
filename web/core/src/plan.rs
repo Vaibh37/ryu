@@ -168,11 +168,7 @@ impl Plan {
                         }
                     }
                     if let Some(db)=prev[b].as_mut(){
-                        for (arow,grow) in lhs.data.chunks_exact(k).zip(g.chunks_exact(n)){
-                            for (&x,dbrow) in arow.iter().zip(db.chunks_exact_mut(n)){
-                                for (d,&v) in dbrow.iter_mut().zip(grow){*d+=x*v;}
-                            }
-                        }
+                        matmul_grad_b(&lhs.data,g,db,lhs.shape.d0,k,n);
                     }
                 }
                 Op::Sum(a)|Op::Mean(a)=>{

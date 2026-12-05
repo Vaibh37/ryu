@@ -164,3 +164,20 @@ budget per call; browser timeout still applies. This is explicit full-batch
 SGD on the supported graph subset, **not** torch.compile or native PyTorch.
 A four-row matrix microtile reuses each source row across output rows without
 changing output accumulation order.
+
+### Register-blocked SIMD128 matrix kernels
+
+The SIMD128 build uses a 4×4 register tile for matrix multiply and weight
+gradients, with explicit double-precision multiply/add (no reduced precision
+or fast-math). Each output element's reduction order is preserved. The
+weight-gradient kernel reads a logical transpose of the input without copying.
+Odd dimensions use disjoint scalar tails. The scalar module and tiny matrices
+retain the previous row-streamed kernels.
+
+CI also builds an otherwise identical SIMD128 module with the
+`legacy-matrix` feature enabled. A direct WASM A/B test alternates those
+modules on one runner for 128×128 and 256×256 forward, 128×128 forward plus
+both gradients, and 200-step dense training. It records independent raw
+samples in `matrix-control-results.json`; the direct ABI timings exclude
+Python and browser startup and are separate from the Chromium results.
+Both modules' training parameter values and loss must agree.

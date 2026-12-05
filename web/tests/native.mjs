@@ -47,6 +47,30 @@ for (const [kind,wasm] of [["scalar",scalar],["simd128",simd]]) {
   assert.deepEqual(values(t),[7,8,9]);
   assert.throws(()=>w.copy_values(t,proxy(new Float64Array(2))),/buffer/);
   assert.equal(releases,2);
+  // Exact binary-fraction fixtures cover all four-row/column tile tails,
+  // transposed weight gradients and repeated accumulation in both builds.
+  for(const [m,k,n] of [[1,3,1],[3,4,5],[4,4,4],[4,5,7],[5,7,4],[7,5,9],[8,9,8],[9,8,11],[16,5,32]]){
+    const token=w.begin_scope();
+    const A=Array.from({length:m*k},(_,i)=>((i*7)%19-9)/8);
+    const B=Array.from({length:k*n},(_,i)=>((i*11)%23-11)/4);
+    const aa=make(2,m,k,true,A),bb=make(2,k,n,true,B);
+    const cc=w.binary(4,aa,bb);
+    const ref=Array.from({length:m*n},(_,i)=>{
+      const r=Math.floor(i/n),c=i%n;let v=0;
+      for(let p=0;p<k;p++)v+=A[r*k+p]*B[p*n+c];
+      return v;
+    });
+    const dA=Array.from({length:m*k},(_,i)=>B.slice((i%k)*n,(i%k+1)*n).reduce((a,b)=>a+b,0));
+    const dB=Array.from({length:k*n},(_,i)=>{
+      let x=0;for(let r=0;r<m;r++)x+=A[r*k+Math.floor(i/n)];return x;
+    });
+    assert.deepEqual(values(cc),ref);
+    const ll=w.unary(1,cc);
+    w.backward(ll);w.backward(ll);
+    assert.deepEqual(grad(aa),dA.map(x=>x*2));
+    assert.deepEqual(grad(bb),dB.map(x=>x*2));
+    w.end_scope(token);
+  }
   const training=await createEngine(wasm);
   const weight=training.create(0,1,1,true,new Float64Array([3]));
   for(let i=0;i<1000;i++){
@@ -86,5 +110,5 @@ for (const [kind,wasm] of [["scalar",scalar],["simd128",simd]]) {
   const fresh = await createEngine(wasm); assert.throws(()=>fresh.item(x),/handle/);
   for (let i=0;i<256;i++) fresh.create(0,1,1,false,new Float64Array([1]));
   assert.throws(()=>fresh.create(0,1,1,false,new Float64Array([1])),/budget/);
-  console.log("WASM_ABI_OK",kind,"binary transfer, forward, backward, snapshots, shape, scoped+compiled training 1000 steps, transactional rollback, limits, fresh instance");
+  console.log("WASM_ABI_OK",kind,"binary transfer, forward, backward, snapshots, shape, odd-sized matrix forward/gradients, scoped+compiled training 1000 steps, transactional rollback, limits, fresh instance");
 }

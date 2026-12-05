@@ -8,6 +8,10 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# Benchmark control: the previous row-streamed matrix kernels.
+legacy-matrix = []
+
 [profile.release]
 opt-level = 3
 lto = true
