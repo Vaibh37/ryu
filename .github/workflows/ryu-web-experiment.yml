@@ -25,8 +25,10 @@ jobs:
           node-version: '24'
       - name: Rust tensor graph native tests
         run: cargo test --locked --manifest-path web/core/Cargo.toml
-      - name: Compile real WebAssembly (no OS or dependency imports)
-        run: cargo build --locked --release --target wasm32-unknown-unknown --manifest-path web/core/Cargo.toml
+      - name: Compile scalar and SIMD128 WebAssembly
+        run: |
+          RUSTFLAGS="-C target-feature=-simd128" cargo build --locked --release --target wasm32-unknown-unknown --manifest-path web/core/Cargo.toml
+          RUSTFLAGS="-C target-feature=+simd128" cargo build --locked --release --target wasm32-unknown-unknown --manifest-path web/core/Cargo.toml --target-dir web/core/target/simd
       - name: Stage pinned Pyodide and verified NumPy packages
         working-directory: web
         run: |

@@ -44,4 +44,6 @@ async function install(name) {
 await install("numpy");
 await copyFile(resolve(root,"core/target/wasm32-unknown-unknown/release/ryu_web_core.wasm"),
   resolve(root,"site/ryu_web_core.wasm"));
-console.log("Ryū/Pyodide runtime assets staged");
+await copyFile(resolve(root,"core/target/simd/wasm32-unknown-unknown/release/ryu_web_core.wasm"),
+  resolve(root,"site/ryu_web_core_simd.wasm"));
+console.log("Ryū/Pyodide runtime assets staged (scalar + SIMD128)");

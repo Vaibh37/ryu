@@ -1,5 +1,5 @@
 import {loadPyodide} from "./vendor/pyodide/pyodide.mjs";
-import {createEngine} from "./native.mjs";
+import {createEngine, selectWasm} from "./native.mjs";
 
 const MAX_CODE = 32_768;
 const MAX_OUTPUT = 16_384;
@@ -26,10 +26,10 @@ self.onmessage = async ({data}) => {
     if (!data || typeof data.code !== "string" || data.code.length > MAX_CODE) {
       throw new Error("Invalid code or code size exceeds limit");
     }
-    const [wasm, facade] = await Promise.all([
-      fetchAsset("./ryu_web_core.wasm", true), fetchAsset("./ryu_torch.py")
+    const [core, facade] = await Promise.all([
+      selectWasm(name => fetchAsset(name, true)), fetchAsset("./ryu_torch.py")
     ]);
-    const native = await createEngine(wasm);
+    const native = await createEngine(core.bytes);
     const py = await loadPyodide({indexURL: new URL("./vendor/pyodide/", import.meta.url).href});
     await py.loadPackage("numpy");
     py.registerJsModule("_ryu_native", native);
@@ -38,7 +38,7 @@ self.onmessage = async ({data}) => {
     py.setStdout({batched: append});
     py.setStderr({batched: append});
     const initialized = performance.now();
-    self.postMessage({type: "ready", initMs: initialized - begin});
+    self.postMessage({type: "ready", initMs: initialized - begin, backend:core.backend});
     // Demo only: fresh isolated worker + no credentials, not a security boundary
     // for potentially hostile submissions. Python-to-JS remains available.
     const result = await py.runPythonAsync(data.code);

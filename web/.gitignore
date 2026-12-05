@@ -2,6 +2,7 @@ core/target/
 node_modules/
 site/vendor/
 site/ryu_web_core.wasm
+site/ryu_web_core_simd.wasm
 __pycache__/
 
 benchmark-results.json

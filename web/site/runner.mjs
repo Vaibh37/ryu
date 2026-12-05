@@ -3,7 +3,7 @@
 export function runCode(code, {startupMs = 60_000, executionMs = 5_000, onReady = () => {}} = {}) {
   if (typeof code !== "string" || code.length > 32_768) throw new Error("Code exceeds limit");
   const worker = new Worker(new URL("./worker.mjs", import.meta.url), {type: "module"});
-  let timer, settled = false, initMs;
+  let timer, settled = false, initMs, backend;
   let finish;
   const promise = new Promise(resolve => {
     finish = result => {
@@ -11,7 +11,7 @@ export function runCode(code, {startupMs = 60_000, executionMs = 5_000, onReady 
       settled = true;
       clearTimeout(timer);
       worker.terminate();
-      resolve({...result, initMs});
+      resolve({...result, initMs, backend});
     };
     timer = setTimeout(() => finish({ok: false, error: "Runtime startup timed out"}), startupMs);
     worker.onmessage = ({data}) => {
@@ -19,6 +19,7 @@ export function runCode(code, {startupMs = 60_000, executionMs = 5_000, onReady 
       if (data.type === "ready") {
         clearTimeout(timer);
         initMs = data.initMs;
+        backend = data.backend;
         timer = setTimeout(() => finish({ok: false, error: "Execution timed out"}), executionMs);
         try { onReady(initMs); } catch { /* status hooks cannot prevent teardown */ }
       } else if (data.type === "result") {

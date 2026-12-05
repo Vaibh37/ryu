@@ -70,20 +70,39 @@ impl Engine {
             self.reserve(shape.len())?;
             if m.checked_mul(k).and_then(|x| x.checked_mul(n)).filter(|&x| x <= MAX_MATMUL).is_none() { return Err(Error::Limit); }
             let mut data = vec![0.; shape.len()];
-            for i in 0..m { for j in 0..k {
-                let x = lhs.data[i*k+j];
-                for l in 0..n { data[i*n+l] += x * rhs.data[j*n+l]; }
-            }}
+            // Contiguous rows + zip avoid repeated index/bounds work and allow
+            // LLVM to vectorize the independent output lanes on SIMD builds.
+            for (a_row, c_row) in lhs.data.chunks_exact(k).zip(data.chunks_exact_mut(n)) {
+                for (&x, b_row) in a_row.iter().zip(rhs.data.chunks_exact(n)) {
+                    for (out, &y) in c_row.iter_mut().zip(b_row) {
+                        *out += x * y;
+                    }
+                }
+            }
             return self.append(shape,data,req,Op::Matmul(a,b));
         }
         let shape = lhs.shape.broadcast(rhs.shape)?;
         self.reserve(shape.len())?;
         let op = match code { 1 => Op::Add(a,b), 2 => Op::Sub(a,b), 3 => Op::Mul(a,b), _ => return Err(Error::Opcode) };
-        let data = (0..shape.len()).map(|i| {
-            let x = lhs.data[lhs.shape.index(i)];
-            let y = rhs.data[rhs.shape.index(i)];
-            match code { 1 => x+y, 2 => x-y, 3 => x*y, _ => unreachable!() }
-        }).collect();
+        // Keep the opcode and broadcasting branches outside the inner loop.
+        // These same-shape/ scalar loops are friendly to auto-vectorization.
+        fn map2<F: Fn(f64, f64) -> f64>(lhs: &Node, rhs: &Node, f: F) -> Vec<f64> {
+            if lhs.shape == rhs.shape {
+                lhs.data.iter().zip(&rhs.data).map(|(&x,&y)| f(x,y)).collect()
+            } else if lhs.shape.rank == 0 {
+                let x = lhs.data[0];
+                rhs.data.iter().map(|&y| f(x,y)).collect()
+            } else {
+                let y = rhs.data[0];
+                lhs.data.iter().map(|&x| f(x,y)).collect()
+            }
+        }
+        let data = match code {
+            1 => map2(lhs,rhs,|x,y| x+y),
+            2 => map2(lhs,rhs,|x,y| x-y),
+            3 => map2(lhs,rhs,|x,y| x*y),
+            _ => unreachable!(),
+        };
         self.append(shape,data,req,op)
     }
     fn unary(&mut self, code: u32, a: usize) -> Result<usize, Error> {
@@ -99,6 +118,15 @@ impl Engine {
             _ => return Err(Error::Opcode),
         };
         self.append(shape,data,req,op)
+    }
+    fn grad_tensor(&mut self, id: usize) -> Result<u32, Error> {
+        let node = self.get(id)?;
+        let Some(g) = &node.grad else { return Ok(0); };
+        let shape = node.shape;
+        self.reserve(shape.len())?;
+        // Snapshot directly inside Rust, not Rust -> Python -> Rust.
+        let data = g.clone();
+        self.leaf(shape, data, false).map(|i| i as u32 + 1)
     }
     fn backward(&mut self, root: usize) -> Result<(), Error> {
         let output = self.get(root)?;
@@ -212,7 +240,7 @@ fn id(handle: u32) -> usize { handle.wrapping_sub(1) as usize }
 }
 #[no_mangle] pub extern "C" fn ryu_len(a:u32) -> u32 { ENGINE.with(|e| result(e.borrow().get(id(a)).map(|n|n.shape.len() as u32),0)) }
 #[no_mangle] pub extern "C" fn ryu_data(a:u32) -> usize { ENGINE.with(|e| result(e.borrow().get(id(a)).map(|n|n.data.as_ptr() as usize),0)) }
-#[no_mangle] pub extern "C" fn ryu_grad(a:u32) -> usize { ENGINE.with(|e| result(e.borrow().get(id(a)).map(|n|n.grad.as_ref().map_or(0,|g|g.as_ptr() as usize)),0)) }
+#[no_mangle] pub extern "C" fn ryu_grad_tensor(a:u32) -> u32 { ENGINE.with(|e| result(e.borrow_mut().grad_tensor(id(a)),0)) }
 #[no_mangle] pub extern "C" fn ryu_requires_grad(a:u32) -> u32 { ENGINE.with(|e| result(e.borrow().get(id(a)).map(|n|u32::from(n.requires_grad)),0)) }
 
 #[cfg(test)]

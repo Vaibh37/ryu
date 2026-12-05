@@ -37,10 +37,36 @@ assert v.grad.tolist() == [0,0,1]
 s = torch.tensor(0, requires_grad=True)
 s.sigmoid().backward()
 assert s.grad.item() == .25
+# Snapshot and buffer parity, including non-contiguous NumPy inputs.
+a = np.arange(18, dtype=np.float64).reshape(3,6)[:,::2]
+t = torch.tensor(a)
+assert t.tolist() == a.tolist()
+a[0,0] = 999
+assert t.tolist()[0][0] == 0
+snapshot = t.numpy()
+snapshot[0,0] = 123
+assert t.tolist()[0][0] == 0
+assert torch.tensor(np.array(3)).shape == ()
+assert torch.tensor((1,2,3)).tolist() == [1.,2.,3.]
+g = torch.tensor([1,2,3], requires_grad=True)
+risk = (g*g).sum()
+risk.backward()
+first = g.grad
+risk.backward()
+assert first.tolist() == [2.,4.,6.]
+assert not first.requires_grad
+assert g.grad.tolist() == [4.,8.,12.]
+for bad in ([True,1],["1"],[float("nan")],[float("inf")],np.array([True]),np.array([0+1j])):
+    try:
+        torch.tensor(bad)
+    except Exception:
+        pass
+    else:
+        raise AssertionError("invalid input accepted")
 print("NUMPY_AND_AUTOGRAD_OK")
 `);
-  assert.equal(ml.ok,true,JSON.stringify(ml)); assert.match(ml.output,/NUMPY_AND_AUTOGRAD_OK/);
-  console.log("BROWSER_ML_OK",JSON.stringify({startupMs:ml.initMs,executionMs:ml.runMs}));
+  assert.equal(ml.ok,true,JSON.stringify(ml)); assert.equal(ml.backend,"simd128"); assert.match(ml.output,/NUMPY_AND_AUTOGRAD_OK/);
+  console.log("BROWSER_ML_OK",JSON.stringify({startupMs:ml.initMs,executionMs:ml.runMs,backend:ml.backend}));
   const err=await execute("import ryu_torch as t\nt.tensor([[1],[2,3]])");
   assert.equal(err.ok,false); assert.match(err.error,/Ragged/);
   const isolated=await execute("assert 'x' not in globals()\nprint('fresh runtime')");

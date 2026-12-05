@@ -1,7 +1,31 @@
-// Dependency-free WebAssembly bridge. Never expose raw memory or handles to
-// the application origin. Python receives an explicitly limited JS module.
+// Bound, synchronous binary bridge between the independent Python and Ryū
+// WebAssembly memories. No live Rust memory view escapes a bridge call.
 const ERRORS = [null, "invalid tensor handle", "unsupported tensor shape", "tensor budget exceeded",
   "non-finite input or result", "tensor does not require gradients", "unsupported operation", "invalid input"];
+const MAX_ELEMENTS = 262144;
+function withF64Buffer(value, n, writable, fn) {
+  if (value instanceof Float64Array) {
+    if (value.length !== n) throw new Error("Invalid buffer length");
+    return fn(value);
+  }
+  if (!value || typeof value.getBuffer !== "function") throw new Error("Expected float64 buffer");
+  // Pyodide exposes a temporary view into its own WASM memory; never retain it
+  // or perform a Python call while a view is borrowed.
+  const b = value.getBuffer();
+  try {
+    if (!(b.data instanceof Float64Array) || !b.c_contiguous || b.ndim !== 1 ||
+        b.offset !== 0 || b.nbytes !== n * 8 || b.data.length !== n ||
+        (writable && b.readonly)) throw new Error("Invalid contiguous float64 buffer");
+    return fn(b.data);
+  } finally { b.release(); }
+}
+// Feature detection by validating the actual compiled SIMD module; no
+// user-agent assumptions. Fetch a scalar build on older browsers.
+export async function selectWasm(fetchBytes) {
+  const simd = await fetchBytes("./ryu_web_core_simd.wasm");
+  if (WebAssembly.validate(new Uint8Array(simd))) return {bytes:simd, backend:"simd128"};
+  return {bytes:await fetchBytes("./ryu_web_core.wasm"), backend:"scalar"};
+}
 export async function createEngine(bytes) {
   const {instance} = await WebAssembly.instantiate(bytes, {});
   const w = instance.exports;
@@ -10,39 +34,46 @@ export async function createEngine(bytes) {
     if (n !== 0) throw new Error(ERRORS[n] ?? "Ryū core error");
   };
   const check = x => { fail(); return x; };
+  const size = id => check(w.ryu_len(id));
   const dimensions = id => {
     const rank = check(w.ryu_rank(id));
     return Array.from({length: rank}, (_, axis) => check(w.ryu_dim(id, axis)));
   };
-  const values = (id, gradient = false) => {
-    const n = check(w.ryu_len(id));
-    const ptr = check(gradient ? w.ryu_grad(id) : w.ryu_data(id));
-    if (!ptr) {
-      if (gradient) return null;
-      throw new Error("Missing tensor data");
-    }
-    // Copy now because growing WASM memory invalidates the views.
-    return Array.from(new Float64Array(w.memory.buffer, ptr, n));
+  const dataView = id => {
+    const n = size(id);
+    const ptr = check(w.ryu_data(id));
+    if (!ptr) throw new Error("Missing tensor data");
+    return new Float64Array(w.memory.buffer, ptr, n);
   };
   return Object.freeze({
-    create(rank, d0, d1, requiresGrad, dataJson) {
-      const data = JSON.parse(dataJson);
+    create(rank, d0, d1, requiresGrad, data) {
       if (!Number.isInteger(rank) || rank < 0 || rank > 2 ||
           !Number.isInteger(d0) || !Number.isInteger(d1) ||
-          d0 <= 0 || d1 <= 0 || !Array.isArray(data) ||
-          data.length !== d0 * d1 || data.length > 262144 ||
-          !data.every(v => typeof v === "number" && Number.isFinite(v))) {
-        throw new Error("Invalid tensor input");
+          d0 <= 0 || d1 <= 0 || d0 > MAX_ELEMENTS || d1 > MAX_ELEMENTS ||
+          d0 * d1 > MAX_ELEMENTS ||
+          (rank === 0 && (d0 !== 1 || d1 !== 1)) || (rank === 1 && d1 !== 1)) {
+        throw new Error("Invalid tensor shape");
       }
-      const ptr = check(w.ryu_input(data.length));
-      new Float64Array(w.memory.buffer, ptr, data.length).set(data);
-      return check(w.ryu_create(rank, d0, d1, requiresGrad ? 1 : 0));
+      const n = d0*d1;
+      return withF64Buffer(data, n, false, src => {
+        const ptr = check(w.ryu_input(n));
+        // Rust and Pyodide own different WASM heaps: one bulk copy is needed.
+        new Float64Array(w.memory.buffer, ptr, n).set(src);
+        return check(w.ryu_create(rank, d0, d1, requiresGrad ? 1 : 0));
+      });
     },
     binary: (op, a, b) => check(w.ryu_binary(op, a, b)),
     unary: (op, a) => check(w.ryu_unary(op, a)),
-    shape: id => JSON.stringify(dimensions(id)),
-    values: id => JSON.stringify(values(id)),
-    gradient: id => JSON.stringify(values(id, true)),
+    shape: dimensions,
+    copy_values(id, target) {
+      const n = size(id);
+      withF64Buffer(target, n, true, dest => dest.set(dataView(id)));
+    },
+    item(id) {
+      if (size(id) !== 1) throw new Error("item() requires one element");
+      return dataView(id)[0];
+    },
+    gradient: id => check(w.ryu_grad_tensor(id)),
     requires_grad: id => Boolean(check(w.ryu_requires_grad(id))),
     backward: id => check(w.ryu_backward(id)),
   });

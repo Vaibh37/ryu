@@ -29,7 +29,8 @@ From the repository root:
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo test --locked --manifest-path web/core/Cargo.toml
-cargo build --locked --release --target wasm32-unknown-unknown --manifest-path web/core/Cargo.toml
+RUSTFLAGS="-C target-feature=-simd128" cargo build --locked --release --target wasm32-unknown-unknown --manifest-path web/core/Cargo.toml
+RUSTFLAGS="-C target-feature=+simd128" cargo build --locked --release --target wasm32-unknown-unknown --manifest-path web/core/Cargo.toml --target-dir web/core/target/simd
 cd web
 npm install --no-save --no-package-lock --ignore-scripts pyodide@314.0.8 playwright@1.58.2
 node scripts/stage-assets.mjs
@@ -87,3 +88,16 @@ Every output is checked against NumPy. Five new-context starts per engine
 measure time until ready (local static HTTP, not internet download speed).
 The CI run records raw samples, p50/p95 and machine/browser metadata. This
 is not a benchmark against native PyTorch, native Ryū or a deployed WASI judge.
+
+### Binary transfer and SIMD
+
+The Python facade packs numeric lists into contiguous native float64 buffers;
+contiguous NumPy inputs can be passed without Python-side repacking.
+The JS bridge borrows Pyodide buffer views for a single synchronous bulk copy
+into or out of Ryū's separate WASM memory, checking dtype, size, contiguity,
+and writable output buffers. No live Rust memory view is returned to Python.
+`tensor.numpy()` and `tensor.grad` return independent snapshots; a gradient
+snapshot is cloned directly in the Rust graph instead of serialized twice.
+The Rust tensor loops use contiguous rows and scalar/same-shape specializations.
+Builds include SIMD128 and scalar modules; the worker validates the SIMD
+module and falls back to scalar on unsupported browsers. Both ABIs are tested.

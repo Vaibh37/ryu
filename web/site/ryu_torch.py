@@ -2,64 +2,78 @@
 This is not PyTorch. CPU f64 only; scalar/vector/matrix, no full broadcasting,
 in-place updates, dtype/device, indexing, nn.Module, optimizers or native wheels.
 """
-import json
-import math
-from _ryu_native import create, binary, unary, shape, values, gradient, requires_grad, backward
+import numpy as np
+from _ryu_native import create, binary, unary, shape, copy_values, item, gradient, requires_grad, backward
 
 MAX_ELEMENTS = 262_144
 
 
-def _number(value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+def _check_types(types):
+    # A set of distinct types is cheap to collect in C. Preserve the strict
+    # real-number-only list/scalar contract without a Python callback per value.
+    if any(not issubclass(t, (int, float)) or issubclass(t, bool) for t in types):
         raise TypeError("Ryū tensors require real Python numbers")
-    value = float(value)
-    if not math.isfinite(value):
-        raise ValueError("Ryū tensors require finite numbers")
-    return value
 
 
-def _flatten(data):
-    if isinstance(data, (list, tuple)):
+def _pack(data):
+    if isinstance(data, np.ndarray):
+        if data.ndim > 2 or not data.size or data.size > MAX_ELEMENTS:
+            raise ValueError("Tensor shape exceeds the budget")
+        if data.dtype.kind not in "iuf":
+            raise TypeError("Ryū tensors require real numbers")
+        dims = data.shape
+    elif isinstance(data, (list, tuple)):
         if not data:
             raise ValueError("Empty tensors are not supported")
         if isinstance(data[0], (list, tuple)):
             cols = len(data[0])
             if not cols or len(data) * cols > MAX_ELEMENTS:
                 raise ValueError("Tensor shape exceeds the budget")
-            if not all(isinstance(row, (list, tuple)) and len(row) == cols for row in data):
-                raise ValueError("Ragged matrices are not supported")
-            return 2, len(data), cols, [_number(x) for row in data for x in row]
-        if len(data) > MAX_ELEMENTS:
-            raise ValueError("Tensor shape exceeds the budget")
-        return 1, len(data), 1, [_number(x) for x in data]
-    return 0, 1, 1, [_number(data)]
-
-
-def _reshape(flat, dims):
-    if not dims:
-        return flat[0]
-    if len(dims) == 1:
-        return flat
-    rows, cols = dims
-    return [flat[i * cols:(i + 1) * cols] for i in range(rows)]
+            types = set()
+            for row in data:
+                if not isinstance(row, (list, tuple)) or len(row) != cols:
+                    raise ValueError("Ragged matrices are not supported")
+                types.update(map(type, row))
+            _check_types(types)
+            dims = (len(data), cols)
+        else:
+            if len(data) > MAX_ELEMENTS:
+                raise ValueError("Tensor shape exceeds the budget")
+            _check_types(set(map(type, data)))
+            dims = (len(data),)
+    else:
+        _check_types({type(data)})
+        dims = ()
+    # Explicit little-endian/native f64 on wasm32. Core validates finite values
+    # for all inputs, including ndarray views. A contiguous float64 ndarray
+    # already in Pyodide memory does not need Python-side repacking.
+    flat = np.ascontiguousarray(data, dtype=np.float64).reshape(-1)
+    if flat.size != (dims[0] if dims else 1) * (dims[1] if len(dims) == 2 else 1):
+        raise ValueError("Unsupported tensor shape")
+    return dims, flat
 
 
 class Tensor:
-    __slots__ = ("_handle",)
+    __slots__ = ("_handle", "_shape")
 
     def __init__(self, data, requires_grad=False):
-        r, d0, d1, flat = _flatten(data)
-        self._handle = create(r, d0, d1, bool(requires_grad), json.dumps(flat, allow_nan=False))
+        dims, flat = _pack(data)
+        self._handle = create(len(dims), dims[0] if dims else 1,
+                              dims[1] if len(dims) == 2 else 1, bool(requires_grad), flat)
+        self._shape = dims
 
     @classmethod
     def _from_handle(cls, handle):
         obj = object.__new__(cls)
         obj._handle = handle
+        obj._shape = None
         return obj
 
     @property
     def shape(self):
-        return tuple(json.loads(shape(self._handle)))
+        if self._shape is None:
+            self._shape = tuple(shape(self._handle).to_py())
+        return self._shape
 
     @property
     def requires_grad(self):
@@ -67,17 +81,20 @@ class Tensor:
 
     @property
     def grad(self):
-        g = json.loads(gradient(self._handle))
-        return None if g is None else Tensor(_reshape(g, self.shape))
+        handle = gradient(self._handle)
+        return Tensor._from_handle(handle) if handle else None
+
+    def numpy(self):
+        """Return an independent float64 ndarray snapshot, never a mutable Rust view."""
+        out = np.empty(self.shape, dtype=np.float64)
+        copy_values(self._handle, out.reshape(-1))
+        return out
 
     def tolist(self):
-        return _reshape([float(x) for x in json.loads(values(self._handle))], self.shape)
+        return self.numpy().tolist()
 
     def item(self):
-        flat = json.loads(values(self._handle))
-        if len(flat) != 1:
-            raise ValueError("item() requires one element")
-        return float(flat[0])
+        return float(item(self._handle))
 
     def _binary(self, code, other):
         other = other if isinstance(other, Tensor) else Tensor(other)
