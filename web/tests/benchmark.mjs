@@ -7,7 +7,7 @@ const listCases = ["mse", "matmul", "sigmoid_backward"];
 const cases = [...listCases, ...listCases.map(c=>c+"_ndarray"),"matmul_backward_ndarray","matmul_256_ndarray","matmul_backward_256_ndarray","mse_fused_ndarray","sigmoid_backward_fused_ndarray"];
 const engines = ["numpy", "ryu"];
 const startupEngines = [...engines,"light"];
-const trainEngines = ["numpy","ryu","compiled","chunked","fused","fused_chunked"];
+const trainEngines = ["numpy","ryu","compiled","chunked","fused","fused_chunked","auto"];
 const models=["xor","dense","deep"];
 const origin = "http://127.0.0.1:8765";
 const program = await readFile(new URL("./benchmark.py",import.meta.url),"utf8");

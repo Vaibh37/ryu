@@ -31,6 +31,8 @@ jobs:
           RUSTFLAGS="-C target-feature=+simd128" cargo build --locked --release --target wasm32-unknown-unknown --manifest-path web/core/Cargo.toml --target-dir web/core/target/simd
       - name: Compile unpacked, unfused matrix and replay control
         run: RUSTFLAGS="-C target-feature=+simd128" cargo build --locked --release --target wasm32-unknown-unknown --manifest-path web/core/Cargo.toml --target-dir web/core/target/previous --features previous-packing,previous-fusion
+      - name: Compile isolated automatic MSE fusion control
+        run: RUSTFLAGS="-C target-feature=+simd128" cargo build --locked --release --target wasm32-unknown-unknown --manifest-path web/core/Cargo.toml --target-dir web/core/target/pre-mse --features previous-mse
       - name: Stage pinned Pyodide and verified NumPy packages
         working-directory: web
         run: |

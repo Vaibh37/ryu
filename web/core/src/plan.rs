@@ -83,6 +83,9 @@ struct Plan {
     scratch:MatrixScratch,
     // (input, square, adjoint scale): reduce(square(input)) at the root.
     square_seed:Option<(usize,usize,f64)>,
+    // Ordinary mean(square(sub(lhs,rhs))) with identical operand shapes.
+    // Private replay can omit the intermediate buffers until final commit.
+    mse_seed:Option<(usize,usize,usize,usize)>,
     #[cfg(not(feature="previous-gradients"))]
     forward_ids:Vec<usize>,
     #[cfg(not(feature="previous-gradients"))]
@@ -149,15 +152,25 @@ impl Plan {
         };
         #[cfg(any(feature="previous-gradients",feature="previous-fusion"))]
         let square_seed:Option<(usize,usize,f64)>=None;
+        #[cfg(not(any(feature="previous-gradients",feature="previous-fusion",feature="previous-mse")))]
+        let mse_seed=match (node.op,square_seed){
+            (Op::Mean(sq),Some((diff,_,_)))=>match engine.nodes[diff].op{
+                Op::Sub(a,b) if engine.nodes[a].shape==engine.nodes[b].shape=>Some((a,b,diff,sq)),
+                _=>None,
+            },
+            _=>None,
+        };
+        #[cfg(any(feature="previous-gradients",feature="previous-fusion",feature="previous-mse"))]
+        let mse_seed:Option<(usize,usize,usize,usize)>=None;
         let grads:Vec<Option<Vec<f64>>>=engine.nodes.iter().enumerate().map(|(i,n)|
-            if active[i]&&n.requires_grad&&!square_seed.is_some_and(|(_,sq,_)|i==root||i==sq){Some(vec![0.;n.data.len()])}else{None}
+            if active[i]&&n.requires_grad&&!square_seed.is_some_and(|(_,sq,_)|i==root||i==sq)&&!mse_seed.is_some_and(|(_,_,diff,_)|i==diff){Some(vec![0.;n.data.len()])}else{None}
         ).collect();
         #[cfg(not(feature="previous-gradients"))]
-        let forward_ids=(0..=root).filter(|&i|active[i]&&engine.nodes[i].requires_grad&&!matches!(engine.nodes[i].op,Op::Leaf)).collect();
+        let forward_ids=(0..=root).filter(|&i|active[i]&&engine.nodes[i].requires_grad&&!matches!(engine.nodes[i].op,Op::Leaf)&&!mse_seed.is_some_and(|(_,_,diff,sq)|i==diff||i==sq||i==root)).collect();
         #[cfg(not(feature="previous-gradients"))]
         let backward_ids=(0..=root).rev().filter(|&i|grads[i].is_some()).collect();
         let scratch=MatrixScratch::for_plan(&engine.nodes,&active);
-        Ok(Self{nodes:engine.nodes.clone(),active,grads,params,root,scratch,square_seed,
+        Ok(Self{nodes:engine.nodes.clone(),active,grads,params,root,scratch,square_seed,mse_seed,
             #[cfg(not(feature="previous-gradients"))] forward_ids,
             #[cfg(not(feature="previous-gradients"))] backward_ids,
         })
@@ -169,11 +182,17 @@ impl Plan {
         }
         #[cfg(not(feature="previous-gradients"))]
         for &id in &self.forward_ids{evaluate(&mut self.nodes,id,&mut self.scratch)?;}
+        if let Some((a,b,_,_))=self.mse_seed{
+            let value=loss::forward::<false>(&self.nodes[a],&self.nodes[b])?;
+            self.nodes[self.root].data[0]=value;
+        }
         Ok(())
     }
     fn backward(&mut self)->Result<(),Error>{
         for g in self.grads.iter_mut().flatten(){g.fill(0.);}
-        if let Some((input,_square,scale))=self.square_seed{
+        if let Some((a,b,_,_))=self.mse_seed{
+            loss::backward::<false>(&self.nodes,&mut self.grads,a,b,1.,false)?;
+        }else if let Some((input,_square,scale))=self.square_seed{
             let dst=self.grads[input].as_mut().ok_or(Error::Plan)?;
             for (d,&x) in dst.iter_mut().zip(&self.nodes[input].data){
                 // Preserve both contributions and their order, not 2*x*scale.
@@ -282,12 +301,19 @@ impl FitSession{
         self.remaining-=steps;
         Ok(self.remaining)
     }
-    fn commit(self,engine:&mut Engine)->f64{
+    fn commit(mut self,engine:&mut Engine)->Result<f64,Error>{
+        // Refresh the skipped intermediate nodes before exposing any update.
+        // If validation fails, dropping this private tape rolls everything back.
+        if let Some((_,_,diff,sq))=self.plan.mse_seed{
+            for id in [diff,sq,self.plan.root]{
+                evaluate(&mut self.plan.nodes,id,&mut self.plan.scratch)?;
+            }
+        }
         let loss=self.plan.nodes[self.plan.root].data[0];
         for (i,node) in self.plan.nodes.into_iter().enumerate(){
             if self.plan.active[i]{engine.nodes[i].data=node.data;}
         }
-        loss
+        Ok(loss)
     }
 }
 impl Engine{
@@ -306,7 +332,7 @@ impl Engine{
     }
     pub(super) fn fit_finish(&mut self)->Result<f64,Error>{
         if self.active_fit.as_ref().ok_or(Error::Plan)?.remaining!=0{return Err(Error::Plan);}
-        Ok(self.active_fit.take().unwrap().commit(self))
+        self.active_fit.take().unwrap().commit(self)
     }
     pub(super) fn fit(&mut self,root:usize,steps:u32,lr:f64)->Result<f64,Error>{
         self.idle()?;
@@ -318,7 +344,7 @@ impl Engine{
         }
         #[cfg(not(feature="previous-gradients"))]
         session.advance(steps)?;
-        Ok(session.commit(self))
+        session.commit(self)
     }
 }
 
@@ -422,6 +448,46 @@ mod tests{
             assert_eq!(c.nodes[square].data,c.nodes[w].data.iter().map(|v|v*v).collect::<Vec<_>>());
             c.end_scope(scope).unwrap();
         }
+    }
+    #[test]
+    fn automatic_mse_fusion_refreshes_all_intermediates(){
+        let make=||{
+            let mut e=Engine::default();
+            let sh=Shape::new(1,3,1).unwrap();
+            let a=e.leaf(sh,vec![0.13,-2.4,1.9],true).unwrap();
+            let b=e.leaf(sh,vec![1.2,0.1,-0.4],true).unwrap();
+            (e,a,b)
+        };
+        let(mut c,a,b)=make();let(mut e,x,y)=make();
+        let t=c.begin_scope().unwrap();
+        let diff=c.binary(2,a,b).unwrap();
+        let sq=c.binary(3,diff,diff).unwrap();
+        let l=c.unary(2,sq).unwrap();
+        let plan=Plan::capture(&c,l,23,0.1).unwrap();
+        #[cfg(not(any(feature="previous-gradients",feature="previous-fusion",feature="previous-mse")))]
+        {
+            assert_eq!(plan.mse_seed,Some((a,b,diff,sq)));
+            assert!(plan.grads[diff].is_none()&&plan.grads[sq].is_none());
+            assert!(plan.forward_ids.is_empty());
+        }
+        drop(plan);
+        c.fit_begin(l,23,0.1).unwrap();
+        assert_eq!(c.fit_advance(7),Ok(16));
+        assert_eq!(c.fit_advance(16),Ok(0));
+        let loss=c.fit_finish().unwrap();
+        for _ in 0..23{
+            let t=e.begin_scope().unwrap();
+            let d=e.binary(2,x,y).unwrap();let q=e.binary(3,d,d).unwrap();let l=e.unary(2,q).unwrap();
+            e.backward(l).unwrap();e.end_scope(t).unwrap();e.sgd_step(0.1).unwrap();
+        }
+        assert_eq!(c.nodes[a].data,e.nodes[x].data);
+        assert_eq!(c.nodes[b].data,e.nodes[y].data);
+        let delta:Vec<_>=c.nodes[a].data.iter().zip(&c.nodes[b].data).map(|(x,y)|x-y).collect();
+        assert_eq!(c.nodes[diff].data,delta);
+        assert_eq!(c.nodes[sq].data,delta.iter().map(|v|v*v).collect::<Vec<_>>());
+        assert_eq!(loss,c.nodes[l].data[0]);
+        assert_eq!(loss,delta.iter().map(|v|v*v).sum::<f64>()/3.);
+        c.end_scope(t).unwrap();
     }
     #[test]
     fn chunked_fit_has_exact_commit_and_private_progress(){

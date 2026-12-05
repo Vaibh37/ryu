@@ -39,8 +39,7 @@ export async function createEngine(bytes) {
     const rank = check(w.ryu_rank(id));
     return Array.from({length: rank}, (_, axis) => check(w.ryu_dim(id, axis)));
   };
-  const dataView = id => {
-    const n = size(id);
+  const dataView = (id,n=size(id)) => {
     const ptr = check(w.ryu_data(id));
     if (!ptr) throw new Error("Missing tensor data");
     return new Float64Array(w.memory.buffer, ptr, n);
@@ -67,11 +66,11 @@ export async function createEngine(bytes) {
     shape: dimensions,
     copy_values(id, target) {
       const n = size(id);
-      withF64Buffer(target, n, true, dest => dest.set(dataView(id)));
+      withF64Buffer(target, n, true, dest => dest.set(dataView(id,n)));
     },
     item(id) {
       if (size(id) !== 1) throw new Error("item() requires one element");
-      return dataView(id)[0];
+      return dataView(id,1)[0];
     },
     gradient: id => check(w.ryu_grad_tensor(id)),
     requires_grad: id => Boolean(check(w.ryu_requires_grad(id))),
@@ -79,9 +78,13 @@ export async function createEngine(bytes) {
     begin_scope: () => check(w.ryu_begin_scope()),
     end_scope: token => check(w.ryu_end_scope(token)),
     sgd_step: lr => check(w.ryu_sgd_step(lr)),
-    fit(id,steps,lr,chunk=0) {
+    fit(id,steps,lr,chunk=-1) {
       if (!Number.isInteger(steps) || steps < 1 || steps > 10000 ||
-          !Number.isFinite(lr) || lr <= 0 || !Number.isInteger(chunk) || chunk < 0 || chunk > 64) throw new Error("Invalid fit arguments");
+          !Number.isFinite(lr) || lr <= 0 || !Number.isInteger(chunk) || chunk < -1 || chunk > 64) throw new Error("Invalid fit arguments");
+      // Empirical browser tuning: medium/large tapes benefit from returning
+      // to JS between batches; tiny tapes avoid the extra calls. No hardware
+      // claim or runtime-specific tiering guarantee; users can override.
+      if (chunk===-1) chunk=steps>=16&&check(w.ryu_live_values())>=8192?8:0;
       if (!chunk) return check(w.ryu_fit(id,steps,lr));
       check(w.ryu_fit_begin(id,steps,lr));
       try {

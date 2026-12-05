@@ -75,7 +75,7 @@ function training(w,rows,widths,steps,projection=false){
   }
   const err=w.binary(2,hidden,target);
   const loss=w.unary(2,w.binary(3,err,err));
-  const initial=w.item(loss),final=w.fit(loss,steps,projection ? .001 : .03);
+  const initial=w.item(loss),final=w.fit(loss,steps,projection ? .001 : .03,0);
   w.end_scope(token);
   const elapsed=performance.now()-start;
   assert(final<initial,JSON.stringify({initial,final,widths}));
@@ -113,7 +113,7 @@ for(let round=0;round<3;round++){
       const x=w.create(1,n,1,true,fixture(n,17)),target=w.create(1,n,1,false,fixture(n,31));
       const start=performance.now(),t=w.begin_scope();
       const d=w.binary(2,x,target),loss=w.unary(2,w.binary(3,d,d));
-      const initial=w.item(loss),final=w.fit(loss,500,2.0);
+      const initial=w.item(loss),final=w.fit(loss,500,2.0,0);
       w.end_scope(t);
       const elapsed=performance.now()-start;
       assert(final<initial);
@@ -126,5 +126,41 @@ for(let round=0;round<3;round++){
   }
 }
 results.vector500={samples:regression,summary:Object.fromEntries(Object.entries(regression).map(([k,x])=>[k,stats(x)]))};
+// Isolate just the new transparent MSE rewrite: same packed kernels,
+// same root-square fusion, same fixtures and exact float64 results.
+const preMse=await readFile(new URL("../core/target/pre-mse/wasm32-unknown-unknown/release/ryu_web_core.wasm",import.meta.url));
+const fusionModels={...models,vector500:[8192,[],500,false]};
+const autoMse={};
+async function vectorFit(bytes){
+  const w=await createEngine(bytes),n=8192;
+  const x=w.create(1,n,1,true,fixture(n,17)),target=w.create(1,n,1,false,fixture(n,31));
+  const start=performance.now(),t=w.begin_scope();
+  const d=w.binary(2,x,target),sq=w.binary(3,d,d),loss=w.unary(2,sq);
+  const final=w.fit(loss,500,2.,0);
+  const elapsed=performance.now()-start;
+  const weights=read(w,x),diff=read(w,d),square=read(w,sq),targets=read(w,target);
+  assert.deepEqual(diff,weights.map((v,i)=>v-targets[i]));
+  assert.deepEqual(square,diff.map(v=>v*v));
+  w.end_scope(t);
+  return {elapsed,final,params:weights};
+}
+for(const [name,args] of Object.entries(fusionModels)){
+  const samples={previous:[],optimized:[]};let ref;
+  for(let round=0;round<3;round++){
+    for(const kind of order(round)){
+      const bytes=kind==="previous"?preMse:optimized;
+      for(let rep=0;rep<3;rep++){
+        const result=name==="vector500"?await vectorFit(bytes):training(await createEngine(bytes),...args);
+        if(!ref)ref=result;
+        assert.equal(result.final,ref.final);
+        assert.deepEqual(result.params,ref.params);
+        samples[kind].push(result.elapsed);
+      }
+    }
+  }
+  autoMse[name]={samples,summary:Object.fromEntries(Object.entries(samples).map(([k,x])=>[k,stats(x)]))};
+}
+console.log("AUTO_MSE_CONTROL "+JSON.stringify(Object.fromEntries(Object.entries(autoMse).map(([k,v])=>[k,v.summary]))));
 console.log("MATRIX_CONTROL "+JSON.stringify(Object.fromEntries(Object.entries(results).map(([k,v])=>[k,v.summary]))));
+results.automatic_mse=autoMse;
 await writeFile(new URL("../matrix-control-results.json",import.meta.url),JSON.stringify(results,null,2)+"\n");

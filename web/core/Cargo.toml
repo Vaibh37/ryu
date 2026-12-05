@@ -17,6 +17,8 @@ previous-gradients = []
 previous-packing = []
 # Same-run control: unfused square/reduction backward seed.
 previous-fusion = []
+# Same-run control: retain ordinary difference/square forward intermediates.
+previous-mse = []
 
 [profile.release]
 opt-level = 3

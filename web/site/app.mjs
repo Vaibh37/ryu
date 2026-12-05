@@ -14,10 +14,9 @@ start = time.perf_counter()
 with torch.graph_scope():
     h = (X @ W + b).sigmoid()
     p = (h @ V + c).sigmoid()
-    d = p-Y
-    loss = (d*d).mean()
+    loss = torch.mse_loss(p,Y)
     print("initial loss:", loss.item())
-    # One Rust/WASM call, 1000 full forward/backward/SGD steps.
+    # Private native replay, 1000 full forward/backward/SGD steps.
     print("final loss:", loss.fit(1000, 2.0))
     print("predictions:", p.tolist())
 print("training ms:", round((time.perf_counter()-start)*1000, 3))
@@ -45,8 +44,7 @@ with torch.graph_scope():
     h1 = (X @ W + b).relu()
     h2 = (h1 @ V + c).relu()
     p = h2 @ U + e
-    d = p-Y
-    loss = (d*d).mean()
+    loss = torch.mse_loss(p,Y)
     print("initial loss:", loss.item())
     print("final loss:", loss.fit(80, .2))
     print("prediction shape:", p.shape)

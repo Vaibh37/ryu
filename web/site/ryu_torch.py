@@ -138,22 +138,26 @@ class Tensor:
     def backward(self):
         backward(self._handle)
 
-    def fit(self, steps, lr, *, chunk_size=0):
+    def fit(self, steps, lr, *, chunk_size=None):
         """Replay captured scalar loss graph in Rust; atomic full-batch SGD.
 
         Requires a single graph_scope, persistent parameters created outside,
         no pending gradients, and this loss as the last graph operation.
         Returns the loss after the final update. Maximum 10,000 steps, with
         an additional graph-work budget; the worker deadline still applies.
-        Optional chunk_size=1..64 splits WASM calls but commits only at the
-        end. It does not yield to Python or change the worker deadline.
+        By default, large tapes use 8-epoch batches; tiny tapes use one
+        call. Set chunk_size=0 for monolithic or 1..64 for explicit batches.
+        Chunking commits only at the end, does not yield to Python, and
+        does not change the worker deadline.
         """
         if isinstance(steps, bool) or not isinstance(steps, int) or not 1 <= steps <= 10000:
             raise ValueError("steps must be an integer from 1 to 10000")
         if isinstance(lr, bool) or not isinstance(lr, (int, float)):
             raise TypeError("learning rate must be a real number")
-        if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or not 0 <= chunk_size <= 64:
-            raise ValueError("chunk_size must be an integer from 0 to 64")
+        if chunk_size is None:
+            chunk_size = -1
+        elif isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or not 0 <= chunk_size <= 64:
+            raise ValueError("chunk_size must be None or an integer from 0 to 64")
         return float(_fit(self._handle, steps, float(lr), chunk_size))
 
     def __repr__(self):

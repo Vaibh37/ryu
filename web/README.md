@@ -131,7 +131,7 @@ surviving computation tape. This is an educational optimizer, not torch.optim.
 Live nodes/values are measured via graph_stats(), not browser RSS. A demo
 trains XOR for 1,000 epochs with a fixed six-leaf persistent graph.
 Three independent training runs per model and engine compare eager Ryū,
-compiled Ryū (explicit, fused, chunked and fused+chunked variants) and the same NumPy analytical-gradient algorithm, including
+compiled Ryū (ordinary, fused, chunked, fused+chunked, and auto-selected variants) and the same NumPy analytical-gradient algorithm, including
 all trained parameters and every prediction. XOR, 128×16 → 32-hidden → 4-output regression, and a deeper 256×32 → 64 → 32 → 8 regression network (4,456 trainable parameters, 2,048 predictions) are tested.
 
 The UI prepares at most one unused worker, skipping hidden tabs/low-memory
@@ -259,11 +259,27 @@ with torch.graph_scope():
     final_loss = loss.fit(steps=200, lr=0.1, chunk_size=8)
 ```
 
-`chunk_size=0` (default) keeps the existing monolithic WASM call. Sizes 1–64
-split execution into bounded epoch batches on a single private tape.
+`chunk_size=None` (default) selects eight-epoch batches for tapes with at
+least 8,192 live values and at least 16 requested epochs; otherwise it uses
+a single call. This is an empirical heuristic based on the 0.6 dense/deep
+benchmarks, not a universal optimal cutoff. `chunk_size=0` explicitly
+selects the monolithic call. Sizes 1–64 split execution into bounded epoch
+batches on a single private tape.
 The transaction rejects graph mutations while active, aborts on failure,
 and publishes final parameter and tensor values only after all batches
 finish. This is synchronous, does not yield to Python, and does not waive
 the overall work budget or worker timeout. The benchmark measures all
-four compiled configurations independently; a chunked speedup is not
-assumed and the default remains unchanged pending evidence.
+five compiled configurations independently, including the automatic default.
+The 0.6 same-run Chromium test measured 48.7 ms fused+chunked vs 63.3 ms
+monolithic for the deep model, and 19.9 ms vs 24.7 ms for the dense model;
+small XOR was 3.1 ms fused monolithic vs 3.3 ms fused+chunked.
+Raw historical results: GitHub Actions run 47500600816. Actual times vary
+by browser and device.
+
+For ordinary `d = prediction - Y; loss = (d*d).mean()` graphs whose
+operands have identical shapes, capture recognizes the terminal loss pattern
+automatically. Private replay skips the difference/square buffers and their
+adjoints; both retained tensors are recomputed before atomic commit. Generic
+broadcasting and other expressions retain their original path. The
+`previous-mse` build isolates the transparent rewrite in a same-run A/B
+control, independently from matrix packing and square-seed fusion.
