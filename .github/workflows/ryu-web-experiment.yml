@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   actual-browser:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -46,3 +46,13 @@ jobs:
             sleep 1
           done
           node web/tests/browser.mjs
+      - name: Package validated static demo
+        uses: actions/upload-artifact@v4
+        with:
+          name: ryu-web-local-demo
+          path: |
+            web/site/
+            web/scripts/serve.py
+            web/README.md
+          if-no-files-found: error
+          retention-days: 3
