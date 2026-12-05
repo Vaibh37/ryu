@@ -192,9 +192,9 @@ Work limits remain conservative and unchanged. Tests verify repeated fit,
 constant expressions, broadcast combinations, exact fan-out gradients and
 transactional failure behavior.
 
-CI also builds an otherwise identical SIMD128 module with the
-`previous-gradients` feature (the last validated 0.3 adjoints/replay). A
-direct WASM A/B alternates the old and new builds for 128/256 square forward,
+In 0.4 CI built an otherwise identical SIMD128 module with the
+`previous-gradients` feature (the validated 0.3 adjoints/replay). The
+direct WASM A/B alternated the old and new builds for 128/256 square forward,
 both gradients, broadcast/sigmoid backward, dense 200-step and deep 80-step
 training, and 100-step training with a fixed preprocessing projection.
 It records raw samples in `matrix-control-results.json`; these direct ABI
@@ -202,3 +202,37 @@ timings exclude Python/browser startup and are separate from Chromium.
 Both builds' training parameter values and loss must agree. The historical
 `legacy-matrix` feature remains available for the row-streamed forward
 control (combine with `previous-gradients` to disable the newer adjoints).
+
+### Packed SIMD panels, fused loss adjoint and startup profiles (0.5)
+
+Large-enough SIMD128 matmuls pack full four-row and four-column groups in
+reduction-major order. This avoids strided panel reads and address
+multiplication inside the 4×4 register tile. The same kernel serves forward,
+left and right gradients; scalar tails read the original layout. Packing
+is used only when all dimensions are at least 16 and the matmul work is at
+least 65,536. Eager scratch is reused for the lifetime of the one-shot worker;
+compiled scratch is reserved before training. Each of the two panel buffers
+and the transpose buffer is individually bounded by MAX_ELEMENTS (262,144
+float64 values, 2 MiB each); the graph's live value counter excludes scratch.
+No relaxed arithmetic or reordered reduction is used.
+
+The replay scheduler recognizes a root sum/mean of a self-multiply (the usual
+squared-error loss). It drops the two intermediate backward buffers and
+seeds the input with the two ordered contributions directly. Forward nodes
+remain available after fit, and the existing finite-result and transaction
+checks still apply. Nonmatching graphs continue through generic replay.
+
+The **light** profile prepares Python + the Rust/WASM runtime without loading
+NumPy. The demo defaults to light for list-based examples and selects full
+for NumPy-based examples. An explicit runtime selector permits either; the
+full profile is still the runner API default (`runCode(code,{profile:"full"})`).
+Light mode does not retry code or silently install dependencies: choose full
+before using NumPy arrays or `.numpy()`. Both modes retain the one-shot worker,
+timeout, cancellation, and idle-expiry behavior, and both remain experimental.
+
+CI compares the identical float64 workloads with the new and unpacked/unfused
+controls (`previous-packing,previous-fusion`) on one runner. The A/B control
+uses the same scratch lifetime; it isolates panel packing and loss fusion.
+It adds an odd rectangular matrix case and an 8,192-value regression graph
+replayed 500 times. Separate cold and prewarmed measurements compare the full
+and light profiles without hiding initialization.

@@ -4,7 +4,8 @@
 function checkCode(code) {
   if (typeof code !== "string" || code.length > 32768) throw new Error("Code exceeds limit");
 }
-export function prepareRunner({startupMs=60_000,idleMs=30_000,onStatus=()=>{}}={}) {
+export function prepareRunner({startupMs=60_000,idleMs=30_000,onStatus=()=>{},profile="full"}={}) {
+  if(profile!=="full"&&profile!=="light")throw new Error("Invalid runtime profile");
   const worker=new Worker(new URL("./worker.mjs",import.meta.url),{type:"module"});
   let state="preparing", timer, task, initMs, backend, claimed=false;
   const status = next => {
@@ -14,7 +15,7 @@ export function prepareRunner({startupMs=60_000,idleMs=30_000,onStatus=()=>{}}={
   const close = result => {
     if(state==="closed")return;
     clearTimeout(timer); worker.terminate(); status("closed");
-    task?.resolve({...result,initMs,backend,waitMs:task.waitMs,prewarmed:task.prewarmed});
+    task?.resolve({...result,initMs,backend,profile,waitMs:task.waitMs,prewarmed:task.prewarmed});
   };
   const execute = () => {
     if(state!=="ready" || !task)return;
@@ -45,10 +46,11 @@ export function prepareRunner({startupMs=60_000,idleMs=30_000,onStatus=()=>{}}={
   };
   worker.onerror=e=>close({ok:false,error:e.message||"Runtime worker failed"});
   timer=setTimeout(()=>close({ok:false,error:"Runtime startup timed out"}),startupMs);
-  worker.postMessage({type:"prepare"});
+  worker.postMessage({type:"prepare",profile});
   return {
     get state(){return state;},
     get claimed(){return claimed;},
+    get profile(){return profile;},
     run(code,{executionMs=5_000,onReady=()=>{}}={}){
       checkCode(code);
       if(claimed||state==="closed")throw new Error("Runtime already consumed or closed");
@@ -61,7 +63,7 @@ export function prepareRunner({startupMs=60_000,idleMs=30_000,onStatus=()=>{}}={
     dispose:()=>close({ok:false,error:"Cancelled"})
   };
 }
-export function runCode(code,{startupMs=60_000,executionMs=5_000,onReady=()=>{}}={}){
+export function runCode(code,{startupMs=60_000,executionMs=5_000,onReady=()=>{},profile="full"}={}){
   checkCode(code);
-  return prepareRunner({startupMs}).run(code,{executionMs,onReady});
+  return prepareRunner({startupMs,profile}).run(code,{executionMs,onReady});
 }

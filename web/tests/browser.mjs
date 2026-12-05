@@ -6,6 +6,7 @@ try {
   page.on("console",m => {if (m.type()==="error") console.error("PAGE",m.text());});
   page.on("pageerror",e => console.error("PAGEERROR",e));
   await page.goto("http://127.0.0.1:8765/",{waitUntil:"load"});
+  assert.equal(await page.locator("#runtime").inputValue(),"light");
   await page.locator("#run").click();
   await page.waitForFunction(()=>document.querySelector("#state").dataset.state === "success" ||
     document.querySelector("#state").dataset.state === "error",{},{timeout:90_000});
@@ -15,6 +16,7 @@ try {
   assert.match(ui,/gradient: \[2\.0, 4\.0, 6\.0\]/);
   console.log("BROWSER_EDITOR_OK", await page.locator("#timing").textContent());
   await page.locator("#example").selectOption("deep");
+  assert.equal(await page.locator("#runtime").inputValue(),"full");
   await page.locator("#run").click();
   await page.waitForFunction(()=>["success","error"].includes(document.querySelector("#state").dataset.state),{},{timeout:90_000});
   const deepUI=await page.locator("#output").textContent();
@@ -46,6 +48,27 @@ try {
     const {runCode}=await import("./runner.mjs");
     return await runCode(code,opts).promise;
   },{code,opts});
+  // Explicit profiles preserve compatibility; the light runtime never loads
+  // the NumPy wheel and does not silently retry arbitrary user code.
+  const lightRequests=[];
+  const record=req=>lightRequests.push(req.url());
+  page.on("request",record);
+  const light=await execute(`import ryu_torch as t
+import sys
+assert "numpy" not in sys.modules
+x=t.tensor([1,2,3], requires_grad=True)
+(x*x).sum().backward()
+assert x.grad.tolist()==[2.,4.,6.]
+print("LIGHT_PROFILE_OK")`,{profile:"light"});
+  page.off("request",record);
+  assert.equal(light.ok,true,JSON.stringify(light));
+  assert.equal(light.profile,"light");assert.match(light.output,/LIGHT_PROFILE_OK/);
+  assert(!lightRequests.some(url=>/numpy.*\.whl/i.test(url)));
+  const missing=await execute("import numpy",{profile:"light"});
+  assert.equal(missing.ok,false);assert.match(missing.error,/lightweight profile/i);
+  const dynamic=await execute("n=__import__('numpy'); print(n.arange(5).sum())",{profile:"full"});
+  assert.equal(dynamic.ok,true,JSON.stringify(dynamic));assert.match(dynamic.output,/10/);
+  console.log("BROWSER_PROFILES_OK",JSON.stringify({lightInitMs:light.initMs,fullInitMs:dynamic.initMs}));
   const lightweight = await execute(`import sys
 import ryu_torch as torch
 assert "numpy" not in sys.modules

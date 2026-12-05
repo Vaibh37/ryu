@@ -45,14 +45,44 @@ impl Shape {
     }
 }
 
+// Reusable matrix workspaces. Each allocation is bounded by a validated
+// matrix shape (at most MAX_ELEMENTS elements), separate from live graph data.
+#[derive(Default)]
+struct MatrixScratch{
+    #[cfg(all(target_arch="wasm32",target_feature="simd128",not(feature="legacy-matrix")))]
+    panels:simd::Panels,
+    #[cfg(all(target_arch="wasm32",target_feature="simd128",not(feature="legacy-matrix"),not(feature="previous-gradients")))]
+    transpose:Vec<f64>,
+}
+
+impl MatrixScratch{
+    // A compiled tape reserves any scratch needed before executing epochs.
+    fn for_plan(_nodes:&[Node],_active:&[bool])->Self{
+        #[cfg(all(target_arch="wasm32",target_feature="simd128",not(feature="legacy-matrix")))]
+        let max_size=_nodes.iter().enumerate().filter_map(|(i,node)|{
+            if _active[i]{
+                if let Op::Matmul(a,b)=node.op{
+                    return Some(_nodes[a].data.len().max(_nodes[b].data.len()).max(node.data.len()));
+                }
+            }
+            None
+        }).max().unwrap_or(0);
+        Self{
+            #[cfg(all(target_arch="wasm32",target_feature="simd128",not(feature="legacy-matrix")))] panels:simd::Panels::with_capacity(max_size),
+            #[cfg(all(target_arch="wasm32",target_feature="simd128",not(feature="legacy-matrix"),not(feature="previous-gradients")))]
+            transpose:Vec::with_capacity(max_size),
+        }
+    }
+}
+
 // Four-row microtile: reuse each B row for four output rows. The inner
 // contiguous operations can auto-vectorize on SIMD128; accumulation order
 // within each output element remains unchanged.
-fn matmul_into(a:&[f64],b:&[f64],out:&mut [f64],m:usize,k:usize,n:usize) {
+fn matmul_into(a:&[f64],b:&[f64],out:&mut [f64],m:usize,k:usize,n:usize,_scratch:&mut MatrixScratch) {
     out.fill(0.);
     #[cfg(all(target_arch="wasm32",target_feature="simd128",not(feature="legacy-matrix")))]
     if m>=4 && k>=4 && n>=4{
-        simd::accumulate::<false>(a,b,out,m,k,n,false);
+        simd::accumulate::<false>(a,b,out,m,k,n,false,&mut _scratch.panels);
         return;
     }
     let tiled=(m/4)*4;
@@ -76,10 +106,10 @@ fn matmul_into(a:&[f64],b:&[f64],out:&mut [f64],m:usize,k:usize,n:usize) {
 
 // dB=A^T*dC, accumulating onto an existing adjoint. The SIMD path reads
 // A with a logical transpose, avoiding a materialized transpose or copies.
-fn matmul_grad_b(a:&[f64],g:&[f64],db:&mut[f64],_m:usize,k:usize,n:usize){
+fn matmul_grad_b(a:&[f64],g:&[f64],db:&mut[f64],_m:usize,k:usize,n:usize,_scratch:&mut MatrixScratch){
     #[cfg(all(target_arch="wasm32",target_feature="simd128",not(feature="legacy-matrix")))]
     if k>=4 && _m>=4 && n>=4{
-        simd::accumulate::<false>(a,g,db,k,_m,n,true);
+        simd::accumulate::<false>(a,g,db,k,_m,n,true,&mut _scratch.panels);
         return;
     }
     for (arow,grow) in a.chunks_exact(k).zip(g.chunks_exact(n)){
@@ -92,21 +122,21 @@ fn matmul_grad_b(a:&[f64],g:&[f64],db:&mut[f64],_m:usize,k:usize,n:usize){
 // dA=dC*B^T. Pack the transposed weights into caller-owned reusable scratch.
 // Compute each dot from zero, then add once to the existing adjoint, just as
 // the scalar implementation does (observable for shared graph branches).
-fn matmul_grad_a(b:&[f64],g:&[f64],da:&mut[f64],_m:usize,k:usize,n:usize,_scratch:&mut Vec<f64>){
+fn matmul_grad_a(b:&[f64],g:&[f64],da:&mut[f64],_m:usize,k:usize,n:usize,_scratch:&mut MatrixScratch){
     #[cfg(all(target_arch="wasm32",target_feature="simd128",not(feature="legacy-matrix"),not(feature="previous-gradients")))]
     if _m>=4 && k>=4 && n>=4{
-        _scratch.resize(k*n,0.);
+        _scratch.transpose.resize(k*n,0.);
         // Small blocks keep both source and destination reasonably local.
         for i in (0..k).step_by(16){
             for j in (0..n).step_by(16){
                 for r in i..(i+16).min(k){
                     for c in j..(j+16).min(n){
-                        _scratch[c*k+r]=b[r*n+c];
+                        _scratch.transpose[c*k+r]=b[r*n+c];
                     }
                 }
             }
         }
-        simd::accumulate::<true>(g,_scratch,da,_m,n,k,false);
+        simd::accumulate::<true>(g,&_scratch.transpose,da,_m,n,k,false,&mut _scratch.panels);
         return;
     }
     for (grow,darow) in g.chunks_exact(n).zip(da.chunks_exact_mut(k)){
@@ -127,6 +157,7 @@ struct Node { handle: u32, shape: Shape, data: Vec<f64>, requires_grad: bool, op
 #[derive(Default)]
 struct Engine {
     nodes: Vec<Node>, values: usize, input: Vec<f64>,
+    matrix_scratch:MatrixScratch,
     // Handles are monotonic across tape reclamation, never reused after scope exit.
     next_handle: u32, next_scope: u32, scopes: Vec<(u32,usize)>,
 }
@@ -156,8 +187,8 @@ impl Engine {
     }
     fn leaf(&mut self, shape: Shape, data: Vec<f64>, req: bool) -> Result<usize, Error> { self.append(shape, data, req, Op::Leaf) }
     fn binary(&mut self, code: u32, a: usize, b: usize) -> Result<usize, Error> {
-        let lhs = self.get(a)?;
-        let rhs = self.get(b)?;
+        let lhs = self.nodes.get(a).ok_or(Error::Handle)?;
+        let rhs = self.nodes.get(b).ok_or(Error::Handle)?;
         let req = lhs.requires_grad || rhs.requires_grad;
         if code == 4 {
             if lhs.shape.rank != 2 || rhs.shape.rank != 2 || lhs.shape.d1 != rhs.shape.d0 { return Err(Error::Shape); }
@@ -166,7 +197,7 @@ impl Engine {
             self.reserve(shape.len())?;
             if m.checked_mul(k).and_then(|x| x.checked_mul(n)).filter(|&x| x <= MAX_MATMUL).is_none() { return Err(Error::Limit); }
             let mut data = vec![0.; shape.len()];
-            matmul_into(&lhs.data,&rhs.data,&mut data,m,k,n);
+            matmul_into(&lhs.data,&rhs.data,&mut data,m,k,n,&mut self.matrix_scratch);
             return self.append(shape,data,req,Op::Matmul(a,b));
         }
         let shape = lhs.shape.broadcast(rhs.shape)?;
@@ -283,7 +314,6 @@ impl Engine {
                 g[index] += value;
             }
         }
-        let mut scratch=Vec::new();
         for id in (0..=root).rev() {
             let Some(g) = adjoints[id].take() else { continue; };
             if !g.iter().all(|x| x.is_finite()) { return Err(Error::NonFinite); }
@@ -326,11 +356,11 @@ impl Engine {
                     // once, skip unneeded operands, and walk contiguous rows.
                     if lhs.requires_grad {
                         let da = adjoints[a].get_or_insert_with(|| vec![0.; m*k]);
-                        matmul_grad_a(&rhs.data,&g,da,m,k,n,&mut scratch);
+                        matmul_grad_a(&rhs.data,&g,da,m,k,n,&mut self.matrix_scratch);
                     }
                     if rhs.requires_grad {
                         let db = adjoints[b].get_or_insert_with(|| vec![0.; k*n]);
-                        matmul_grad_b(&lhs.data,&g,db,m,k,n);
+                        matmul_grad_b(&lhs.data,&g,db,m,k,n,&mut self.matrix_scratch);
                     }
                 }
                 Op::Sum(a) | Op::Mean(a) => {
@@ -461,7 +491,7 @@ mod tests {
                 for n in [1,3,5,16] {
                     let a:Vec<_>=(0..m*k).map(|i| ((i*17%23) as f64-11.)/7.).collect();
                     let b:Vec<_>=(0..k*n).map(|i| ((i*11%19) as f64-9.)/5.).collect();
-                    let mut c=vec![0.;m*n];matmul_into(&a,&b,&mut c,m,k,n);
+                    let mut c=vec![0.;m*n];matmul_into(&a,&b,&mut c,m,k,n,&mut MatrixScratch::default());
                     for i in 0..m {for j in 0..n {
                         let reference=(0..k).map(|p|a[i*k+p]*b[p*n+j]).sum::<f64>();
                         assert_eq!(c[i*n+j],reference);

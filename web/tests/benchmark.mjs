@@ -6,6 +6,7 @@ import os from "node:os";
 const listCases = ["mse", "matmul", "sigmoid_backward"];
 const cases = [...listCases, ...listCases.map(c=>c+"_ndarray"),"matmul_backward_ndarray","matmul_256_ndarray","matmul_backward_256_ndarray"];
 const engines = ["numpy", "ryu"];
+const startupEngines = [...engines,"light"];
 const trainEngines = ["numpy","ryu","compiled"];
 const models=["xor","dense","deep"];
 const origin = "http://127.0.0.1:8765";
@@ -17,7 +18,7 @@ const report = {environment:{browser:browser.version(), platform:os.platform(),
   methodology:{warmupPerWorker:3,samplesPerWorker:15,rounds:3,
     startupPerEngine:5, precision:"float64", baseline:"Pyodide/NumPy; analytical gradient, not NumPy autograd",
     timing:"local static HTTP, new Chromium context per cold startup; kernel excludes input/output marshaling; total includes matching list or ndarray input/output; validation excluded"},
-  startup:{numpy:[],ryu:[]}, prepared:[], training:Object.fromEntries(models.map(m=>[m,Object.fromEntries(trainEngines.map(e=>[e,[]]))])), cases:Object.fromEntries(cases.map(c=>[c,{numpy:[],ryu:[]}]))};
+  startup:{numpy:[],ryu:[],light:[]}, prepared:{full:[],light:[]}, training:Object.fromEntries(models.map(m=>[m,Object.fromEntries(trainEngines.map(e=>[e,[]]))])), cases:Object.fromEntries(cases.map(c=>[c,{numpy:[],ryu:[]}]))};
 const stats = xs => {
   assert(xs.length > 0 && xs.every(x=>Number.isFinite(x)&&x>=0));
   const s = [...xs].sort((a,b)=>a-b);
@@ -29,7 +30,7 @@ async function execute(page, engine, code) {
     let readyMs;
     if (engine !== "numpy") {
       const {runCode}=await import("./runner.mjs");
-      const res = await runCode(code,{startupMs:90_000,executionMs:60_000,onReady:()=>{readyMs=performance.now()-start;}}).promise;
+      const res = await runCode(code,{profile:engine==="light"?"light":"full",startupMs:90_000,executionMs:60_000,onReady:()=>{readyMs=performance.now()-start;}}).promise;
       return {...res,readyMs,wallMs:performance.now()-start};
     }
     const w = new Worker("./bench-baseline-worker.mjs",{type:"module"});
@@ -57,7 +58,7 @@ async function newPage() {
 try {
   // Alternate ordering to mitigate machine load and cache-order bias.
   for(let i=0;i<5;i++) {
-    for(const engine of i%2 ? [...engines].reverse() : engines) {
+    for(const engine of i%2 ? [...startupEngines].reverse() : startupEngines) {
       const {ctx,page}=await newPage();
       try{
         const res=await execute(page,engine,"print('BOOT_OK')");
@@ -73,22 +74,23 @@ try {
   // the click, never hidden or represented as a faster cold start.
   const {ctx,page}=await newPage();
   try{
-    for(let i=0;i<5;i++){
-      const data=await page.evaluate(async()=>{
+    for(let i=0;i<5;i++)for(const profile of i%2?["light","full"]:["full","light"]){
+      const data=await page.evaluate(async(profile)=>{
         const {prepareRunner}=await import("./runner.mjs");
-        const p=prepareRunner({startupMs:90000,idleMs:30000});
+        const p=prepareRunner({startupMs:90000,idleMs:30000,profile});
         const until=performance.now()+90000;
         while(p.state==="preparing" && performance.now()<until)await new Promise(r=>setTimeout(r,20));
         if(p.state!=="ready")throw new Error("warm runtime failed");
         const start=performance.now();
         const r=await p.run("print('BOOT_OK')").promise;
         return {...r,click_to_result_ms:performance.now()-start};
-      });
+      },profile);
       assert.equal(data.ok,true,JSON.stringify(data));
       assert.equal(data.prewarmed,true);
       assert.match(data.output,/BOOT_OK/);
-      report.prepared.push({ready_ms:data.waitMs,wall_ms:data.click_to_result_ms,init_ms:data.initMs,run_ms:data.runMs});
-      console.log("BENCH_PREPARED",i+1,JSON.stringify(report.prepared.at(-1)));
+      assert.equal(data.profile,profile);
+      report.prepared[profile].push({ready_ms:data.waitMs,wall_ms:data.click_to_result_ms,init_ms:data.initMs,run_ms:data.runMs});
+      console.log("BENCH_PREPARED",profile,i+1,JSON.stringify(report.prepared[profile].at(-1)));
     }
     for(let round=0;round<3;round++){
       for(const c of cases){
@@ -129,12 +131,12 @@ try {
       }
     }
   }finally{await ctx.close();}
-  report.summary = {startup:Object.fromEntries(engines.map(e=>[e,stats(report.startup[e].map(x=>x.ready_ms))])),
-    prepared:{ready_ms:stats(report.prepared.map(x=>x.ready_ms)),wall_ms:stats(report.prepared.map(x=>x.wall_ms)),init_ms:stats(report.prepared.map(x=>x.init_ms))},
+  report.summary = {startup:Object.fromEntries(startupEngines.map(e=>[e,stats(report.startup[e].map(x=>x.ready_ms))])),
+    prepared:Object.fromEntries(["full","light"].map(p=>[p,{ready_ms:stats(report.prepared[p].map(x=>x.ready_ms)),wall_ms:stats(report.prepared[p].map(x=>x.wall_ms)),init_ms:stats(report.prepared[p].map(x=>x.init_ms))}])),
     training:Object.fromEntries(models.map(m=>[m,Object.fromEntries(trainEngines.map(e=>[e,{elapsed_ms:stats(report.training[m][e].map(x=>x.elapsed_ms)),loss:report.training[m][e][0].loss,graph:report.training[m][e][0].graph,max_parameter_error:Math.max(...report.training[m][e].map(x=>x.max_parameter_error))}]))])),
     cases:Object.fromEntries(cases.map(c=>[c,Object.fromEntries(engines.map(e=>[e,Object.fromEntries(
       ["kernel_ms","total_ms","input_ms","output_ms"].map(k=>[k,stats(report.cases[c][e].map(x=>x[k]))]))]))]))};
   console.log("BENCHMARK_SUMMARY "+JSON.stringify(report.summary));
   await writeFile(new URL("../benchmark-results.json",import.meta.url),JSON.stringify(report,null,2)+"\n");
-  console.log("BENCHMARK_OK: validated all "+(cases.length*2*45)+" measured workload samples; 10 cold starts, 5 prewarmed clicks, 11520 training epochs");
+  console.log("BENCHMARK_OK: validated all "+(cases.length*2*45)+" measured workload samples; 15 cold starts, 10 prewarmed clicks, 11520 training epochs");
 }finally{await browser.close();}

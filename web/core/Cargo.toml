@@ -13,6 +13,10 @@ crate-type = ["cdylib", "rlib"]
 legacy-matrix = []
 # Control: last validated register-blocked build with old adjoints and replay.
 previous-gradients = []
+# Same-run control: register-blocked SIMD without packed panels.
+previous-packing = []
+# Same-run control: unfused square/reduction backward seed.
+previous-fusion = []
 
 [profile.release]
 opt-level = 3

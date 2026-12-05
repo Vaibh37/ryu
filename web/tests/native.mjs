@@ -49,7 +49,7 @@ for (const [kind,wasm] of [["scalar",scalar],["simd128",simd]]) {
   assert.equal(releases,2);
   // Exact binary-fraction fixtures cover all four-row/column tile tails,
   // transposed weight gradients and repeated accumulation in both builds.
-  for(const [m,k,n] of [[1,3,1],[3,4,5],[4,4,4],[4,5,7],[5,7,4],[7,5,9],[8,9,8],[9,8,11],[16,5,32]]){
+  for(const [m,k,n] of [[1,3,1],[3,4,5],[4,4,4],[4,5,7],[5,7,4],[7,5,9],[8,9,8],[9,8,11],[16,5,32],[33,65,35],[32,64,32]]){
     const token=w.begin_scope();
     const A=Array.from({length:m*k},(_,i)=>((i*7)%19-9)/8);
     const B=Array.from({length:k*n},(_,i)=>((i*11)%23-11)/4);
@@ -73,7 +73,7 @@ for (const [kind,wasm] of [["scalar",scalar],["simd128",simd]]) {
   }
   // Nonbinary fractions and a pre-existing branch contribution exercise
   // exact reduction order for dA, even when both tiled and scalar tails run.
-  for (const [m,k,n] of [[4,4,4],[5,9,7],[8,11,5]]){
+  for (const [m,k,n] of [[4,4,4],[5,9,7],[8,11,5],[33,65,35]]){
     const token=w.begin_scope();
     const A=Array.from({length:m*k},(_,i)=>((i*7)%19-9)/7);
     const B=Array.from({length:k*n},(_,i)=>((i*11)%23-11)/13);
@@ -138,5 +138,5 @@ for (const [kind,wasm] of [["scalar",scalar],["simd128",simd]]) {
   const fresh = await createEngine(wasm); assert.throws(()=>fresh.item(x),/handle/);
   for (let i=0;i<256;i++) fresh.create(0,1,1,false,new Float64Array([1]));
   assert.throws(()=>fresh.create(0,1,1,false,new Float64Array([1])),/budget/);
-  console.log("WASM_ABI_OK",kind,"binary transfer, forward, backward, snapshots, shape, odd-sized matrix forward/gradients and exact fan-out, scoped+compiled training 1000 steps, transactional rollback, limits, fresh instance");
+  console.log("WASM_ABI_OK",kind,"binary transfer, forward, backward, snapshots, shape, odd-sized and packed matrix forward/gradients and exact fan-out, scoped+compiled training 1000 steps, transactional rollback, limits, fresh instance");
 }

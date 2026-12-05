@@ -80,15 +80,16 @@ print("live graph:", torch.graph_stats())`,
 };
 const el = id => document.getElementById(id);
 const code = el("code"), output = el("output"), timing = el("timing");
-const run = el("run"), stop = el("stop"), state = el("state");
+const run = el("run"), stop = el("stop"), state = el("state"), profile=el("runtime"), example=el("example");
 let active, prepared;
 function warm() {
   // Bound idle memory to one never-used worker; skip low-memory devices and
   // hidden tabs. Expired workers are replaced only on editor interaction.
   if(active || document.hidden || new URL(location.href).searchParams.has("cold") ||
       (navigator.deviceMemory && navigator.deviceMemory<4))return;
-  if(prepared && prepared.state!=="closed")return;
-  try{prepared=prepareRunner({idleMs:30000,onStatus:next=>{
+  if(prepared && prepared.state!=="closed" && prepared.profile===profile.value)return;
+  releaseIdle();
+  try{prepared=prepareRunner({profile:profile.value,idleMs:30000,onStatus:next=>{
     if(!active && next==="ready" && state.dataset.state==="idle")status("Runtime ready","idle");
   }});}catch{/* cold run remains available */}
 }
@@ -98,28 +99,34 @@ window.addEventListener("pagehide",()=>{releaseIdle();active?.cancel();});
 code.addEventListener("focus",warm);
 code.addEventListener("input",warm);
 function status(text, name) {state.textContent=text; state.dataset.state=name;}
-function load() {code.value=examples[el("example").value];}
-el("example").addEventListener("change",load);
+function load() {
+  code.value=examples[example.value];
+  const next=["deep","numpy"].includes(example.value)?"full":"light";
+  if(profile.value!==next){releaseIdle();profile.value=next;}
+  warm();
+}
+example.addEventListener("change",load);
+profile.addEventListener("change",()=>{releaseIdle();status("Ready","idle");warm();});
 load();
 warm();
 run.addEventListener("click", async () => {
   if (active) return;
   output.textContent = ""; timing.textContent = ""; status("Loading runtime", "loading");
-  run.disabled = true; stop.disabled = false;
+  run.disabled = true; stop.disabled = false; profile.disabled=true;example.disabled=true;
   try {
-    const opts={onReady:()=>status("Executing","running")};
+    const opts={profile:profile.value,onReady:()=>status("Executing","running")};
     const candidate=prepared;prepared=undefined;
-    if(candidate && candidate.state!=="closed"){
+    if(candidate && candidate.state!=="closed" && candidate.profile===profile.value){
       try{active=candidate.run(code.value,opts);}
       catch(e){candidate.dispose();throw e;}
-    }else active=runCode(code.value,opts);
+    }else {candidate?.dispose();active=runCode(code.value,opts);}
     const r = await active.promise;
     output.textContent = [r.output ?? "", r.truncated ? "[output truncated]" : "", r.error ?? ""].filter(Boolean).join("\n") || "(no output)";
     timing.textContent = [Number.isFinite(r.waitMs) ? `click-to-ready ${r.waitMs.toFixed(1)} ms` : "",
-      Number.isFinite(r.initMs) ? `runtime initialization ${r.initMs.toFixed(0)} ms${r.prewarmed?" (prepared)":""}` : "",
+      Number.isFinite(r.initMs) ? `${r.profile==="light"?"light":"full"} runtime initialization ${r.initMs.toFixed(0)} ms${r.prewarmed?" (prepared)":""}` : "",
       Number.isFinite(r.runMs) ? `execution ${r.runMs.toFixed(1)} ms` : ""].filter(Boolean).join(" · ");
     status(r.ok ? "Finished" : "Stopped / error", r.ok ? "success" : "error");
   } catch (err) {output.textContent=String(err);status("Error","error");}
-  finally {active=undefined;run.disabled=false;stop.disabled=true;warm();}
+  finally {active=undefined;run.disabled=false;stop.disabled=true;profile.disabled=false;example.disabled=false;warm();}
 });
 stop.addEventListener("click",()=>active?.cancel());

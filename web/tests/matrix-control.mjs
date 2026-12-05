@@ -1,6 +1,6 @@
-// Same-run A/B against the last validated register-blocked Ryū release.
-// Same compiler flags and ABI; previous-gradients disables the new adjoints
-// and compiled replay scheduling. All timings are direct WASM, not Python.
+// Same-run A/B of unpacked/unfused 0.4 kernels vs the new packed/fused path.
+// Same compiler flags, ABI and scratch lifetime in both builds. All timings
+// are direct WASM, not Python.
 import assert from "node:assert/strict";
 import {readFile,writeFile} from "node:fs/promises";
 import {createEngine} from "../site/native.mjs";
@@ -30,6 +30,11 @@ function gradient(n){return w=>{
 const kernels={
   matmul128:forward(128),matmul256:forward(256),
   gradient128:gradient(128),gradient256:gradient(256),
+  rectangular(w){
+    const a=make(w,129,97,false,17),b=make(w,97,127,false,31);
+    return()=>{const t=w.begin_scope();w.binary(4,a,b);w.end_scope(t);};
+  },
+
   broadcast_backward(w){
     const x=fixture(256*64,17),y=fixture(64,31);
     return()=>{const t=w.begin_scope();
@@ -98,5 +103,28 @@ for(const [name,args] of Object.entries(models)){
   }
   results[name]={samples,summary:Object.fromEntries(Object.entries(samples).map(([k,x])=>[k,stats(x)]))};
 }
+const regression={previous:[],optimized:[]};
+let regressionRef;
+for(let round=0;round<3;round++){
+  for(const kind of order(round)){
+    for(let rep=0;rep<3;rep++){
+      const w=await createEngine(modules[kind]);
+      const n=8192;
+      const x=w.create(1,n,1,true,fixture(n,17)),target=w.create(1,n,1,false,fixture(n,31));
+      const start=performance.now(),t=w.begin_scope();
+      const d=w.binary(2,x,target),loss=w.unary(2,w.binary(3,d,d));
+      const initial=w.item(loss),final=w.fit(loss,500,2.0);
+      w.end_scope(t);
+      const elapsed=performance.now()-start;
+      assert(final<initial);
+      const values=read(w,x);
+      if(!regressionRef)regressionRef={final,values};
+      assert.equal(final,regressionRef.final);
+      assert.deepEqual(values,regressionRef.values);
+      regression[kind].push(elapsed);
+    }
+  }
+}
+results.vector500={samples:regression,summary:Object.fromEntries(Object.entries(regression).map(([k,x])=>[k,stats(x)]))};
 console.log("MATRIX_CONTROL "+JSON.stringify(Object.fromEntries(Object.entries(results).map(([k,v])=>[k,v.summary]))));
 await writeFile(new URL("../matrix-control-results.json",import.meta.url),JSON.stringify(results,null,2)+"\n");

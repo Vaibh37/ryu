@@ -34,7 +34,7 @@ fn elementwise<F: Fn(f64,f64)->f64>(out: &mut [f64], lhs: &Node, rhs: &Node, f: 
         }
     }
 }
-fn evaluate(nodes:&mut [Node], id:usize) -> Result<(),Error> {
+fn evaluate(nodes:&mut [Node], id:usize,scratch:&mut MatrixScratch) -> Result<(),Error> {
     let (prev,tail)=nodes.split_at_mut(id);
     let cur=&mut tail[0];
     let out=&mut cur.data;
@@ -45,7 +45,7 @@ fn evaluate(nodes:&mut [Node], id:usize) -> Result<(),Error> {
         Op::Mul(a,b)=>elementwise(out,&prev[a],&prev[b],|x,y|x*y),
         Op::Matmul(a,b)=>{
             let (lhs,rhs)=(&prev[a],&prev[b]);
-            matmul_into(&lhs.data,&rhs.data,out,lhs.shape.d0,lhs.shape.d1,rhs.shape.d1);
+            matmul_into(&lhs.data,&rhs.data,out,lhs.shape.d0,lhs.shape.d1,rhs.shape.d1,scratch);
         }
         Op::Sum(a)=>out[0]=prev[a].data.iter().sum(),
         Op::Mean(a)=>out[0]=prev[a].data.iter().sum::<f64>()/prev[a].data.len() as f64,
@@ -78,7 +78,9 @@ struct Plan {
     grads:Vec<Option<Vec<f64>>>,
     params:Vec<usize>,
     root:usize,
-    scratch:Vec<f64>,
+    scratch:MatrixScratch,
+    // (input, square, adjoint scale): reduce(square(input)) at the root.
+    square_seed:Option<(usize,usize,f64)>,
     #[cfg(not(feature="previous-gradients"))]
     forward_ids:Vec<usize>,
     #[cfg(not(feature="previous-gradients"))]
@@ -127,27 +129,31 @@ impl Plan {
             work=work.checked_add(cost).ok_or(Error::Limit)?;
         }
         if work.checked_mul(steps as u64+1).filter(|&v|v<=MAX_TRAIN_WORK).is_none(){return Err(Error::Limit);}
-        let grads=engine.nodes.iter().enumerate().map(|(i,n)|
-            if active[i]&&n.requires_grad{Some(vec![0.;n.data.len()])}else{None}
+        // The root has one predecessor; if it is a self-multiply, that
+        // predecessor has no other active consumer. Seed its operand directly.
+        // Keep both forward nodes and their values for post-fit inspection.
+        #[cfg(not(any(feature="previous-gradients",feature="previous-fusion")))]
+        let square_seed=match node.op{
+            Op::Sum(sq)|Op::Mean(sq)=>match engine.nodes[sq].op{
+                Op::Mul(a,b) if a==b=>{
+                    let scale=if matches!(node.op,Op::Mean(..)){1./engine.nodes[sq].data.len() as f64}else{1.};
+                    Some((a,sq,scale))
+                }
+                _=>None,
+            },
+            _=>None,
+        };
+        #[cfg(any(feature="previous-gradients",feature="previous-fusion"))]
+        let square_seed:Option<(usize,usize,f64)>=None;
+        let grads:Vec<Option<Vec<f64>>>=engine.nodes.iter().enumerate().map(|(i,n)|
+            if active[i]&&n.requires_grad&&!square_seed.is_some_and(|(_,sq,_)|i==root||i==sq){Some(vec![0.;n.data.len()])}else{None}
         ).collect();
         #[cfg(not(feature="previous-gradients"))]
         let forward_ids=(0..=root).filter(|&i|active[i]&&engine.nodes[i].requires_grad&&!matches!(engine.nodes[i].op,Op::Leaf)).collect();
         #[cfg(not(feature="previous-gradients"))]
-        let backward_ids=(0..=root).rev().filter(|&i|active[i]&&engine.nodes[i].requires_grad).collect();
-        // Reserve the maximum reusable transpose before training begins.
-        #[cfg(all(target_arch="wasm32",target_feature="simd128",not(feature="legacy-matrix"),not(feature="previous-gradients")))]
-        let scratch=Vec::with_capacity(engine.nodes.iter().enumerate().filter_map(|(i,n)|{
-            if let Op::Matmul(a,b)=n.op{
-                let lhs=&engine.nodes[a];let rhs=&engine.nodes[b];
-                if active[i]&&lhs.requires_grad&&lhs.shape.d0>=4&&lhs.shape.d1>=4&&rhs.shape.d1>=4{
-                    return Some(rhs.data.len());
-                }
-            }
-            None
-        }).max().unwrap_or(0));
-        #[cfg(not(all(target_arch="wasm32",target_feature="simd128",not(feature="legacy-matrix"),not(feature="previous-gradients"))))]
-        let scratch=Vec::new();
-        Ok(Self{nodes:engine.nodes.clone(),active,grads,params,root,scratch,
+        let backward_ids=(0..=root).rev().filter(|&i|grads[i].is_some()).collect();
+        let scratch=MatrixScratch::for_plan(&engine.nodes,&active);
+        Ok(Self{nodes:engine.nodes.clone(),active,grads,params,root,scratch,square_seed,
             #[cfg(not(feature="previous-gradients"))] forward_ids,
             #[cfg(not(feature="previous-gradients"))] backward_ids,
         })
@@ -155,15 +161,24 @@ impl Plan {
     fn forward(&mut self)->Result<(),Error>{
         #[cfg(feature="previous-gradients")]
         for id in 0..=self.root{
-            if self.active[id]&&!matches!(self.nodes[id].op,Op::Leaf){evaluate(&mut self.nodes,id)?;}
+            if self.active[id]&&!matches!(self.nodes[id].op,Op::Leaf){evaluate(&mut self.nodes,id,&mut self.scratch)?;}
         }
         #[cfg(not(feature="previous-gradients"))]
-        for &id in &self.forward_ids{evaluate(&mut self.nodes,id)?;}
+        for &id in &self.forward_ids{evaluate(&mut self.nodes,id,&mut self.scratch)?;}
         Ok(())
     }
     fn backward(&mut self)->Result<(),Error>{
         for g in self.grads.iter_mut().flatten(){g.fill(0.);}
-        self.grads[self.root].as_mut().ok_or(Error::Plan)?[0]=1.;
+        if let Some((input,_square,scale))=self.square_seed{
+            let dst=self.grads[input].as_mut().ok_or(Error::Plan)?;
+            for (d,&x) in dst.iter_mut().zip(&self.nodes[input].data){
+                // Preserve both contributions and their order, not 2*x*scale.
+                let v=scale*x;
+                *d+=v;*d+=v;
+            }
+        }else{
+            self.grads[self.root].as_mut().ok_or(Error::Plan)?[0]=1.;
+        }
         #[cfg(feature="previous-gradients")]
         let ids=(0..=self.root).rev();
         #[cfg(not(feature="previous-gradients"))]
@@ -213,7 +228,7 @@ impl Plan {
                         matmul_grad_a(&rhs.data,g,da,lhs.shape.d0,k,n,&mut self.scratch);
                     }
                     if let Some(db)=prev[b].as_mut(){
-                        matmul_grad_b(&lhs.data,g,db,lhs.shape.d0,k,n);
+                        matmul_grad_b(&lhs.data,g,db,lhs.shape.d0,k,n,&mut self.scratch);
                     }
                 }
                 Op::Sum(a)|Op::Mean(a)=>{
@@ -344,6 +359,35 @@ mod tests{
         assert!(second<first);assert_eq!(e.nodes[constant].data,[6.]);
         assert_eq!(e.nodes[loss].data[0],second);
         e.end_scope(t).unwrap();assert_eq!(e.nodes.len(),3);
+    }
+    #[test]
+    fn square_reduction_fusion_matches_eager_for_sum_and_mean(){
+        for reduction in [1,2]{
+            let mut c=Engine::default();let mut e=Engine::default();
+            let shape=Shape::new(1,5,1).unwrap();
+            let init=vec![0.123, -0.725, 1.93, 0.001, -0.11];
+            let w=c.leaf(shape,init.clone(),true).unwrap();
+            let x=e.leaf(shape,init,true).unwrap();
+            let scope=c.begin_scope().unwrap();
+            let square=c.binary(3,w,w).unwrap();
+            let loss=c.unary(reduction,square).unwrap();
+            let plan=Plan::capture(&c,loss,40,0.07).unwrap();
+            #[cfg(not(any(feature="previous-gradients",feature="previous-fusion")))]
+            {
+                assert_eq!(plan.square_seed.map(|s|s.0),Some(w));
+                assert!(plan.grads[square].is_none()&&plan.grads[loss].is_none());
+            }
+            let _=plan;
+            c.fit(loss,40,0.07).unwrap();
+            for _ in 0..40{
+                let t=e.begin_scope().unwrap();
+                let s=e.binary(3,x,x).unwrap();let l=e.unary(reduction,s).unwrap();
+                e.backward(l).unwrap();e.end_scope(t).unwrap();e.sgd_step(0.07).unwrap();
+            }
+            assert_eq!(c.nodes[w].data,e.nodes[x].data);
+            assert_eq!(c.nodes[square].data,c.nodes[w].data.iter().map(|v|v*v).collect::<Vec<_>>());
+            c.end_scope(scope).unwrap();
+        }
     }
     #[test]
     fn rejects_work_budget(){

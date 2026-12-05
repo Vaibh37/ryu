@@ -8,7 +8,7 @@ const fetchAsset = async (name, bytes = false) => {
   if (!response.ok) throw new Error(`Asset unavailable: ${name}`);
   return bytes ? response.arrayBuffer() : response.text();
 };
-let state = "idle", py, output = "", truncated = false;
+let state = "idle", py, profile, output = "", truncated = false;
 const append = line => {
   if (truncated) return;
   const rest = MAX_OUTPUT - output.length;
@@ -19,25 +19,35 @@ const append = line => {
 };
 function fail(error) {
   state = "finished";
-  self.postMessage({type:"result",ok:false,output,truncated,error:String(error?.message??error).slice(0,4096)});
+  let message=String(error?.message??error);
+  if(profile==="light" && /ModuleNotFoundError/.test(message) && /numpy/i.test(message)){
+    message+="\nNumPy is not preloaded in the lightweight profile. Select Python + NumPy and rerun.";
+  }
+  self.postMessage({type:"result",ok:false,output,truncated,error:message.slice(0,4096)});
 }
 self.onmessage = async ({data}) => {
   if (data?.type === "prepare" && state === "idle") {
     state = "preparing";
     const begin = performance.now();
     try {
-      const [core, facade, runtime] = await Promise.all([
-        selectWasm(name => fetchAsset(name,true)),fetchAsset("./ryu_torch.py"),
-        loadPyodide({indexURL:new URL("./vendor/pyodide/",import.meta.url).href})
-      ]);
-      py = runtime;
-      const [native] = await Promise.all([createEngine(core.bytes),py.loadPackage("numpy")]);
+      profile=data.profile??"full";
+      if(profile!=="light"&&profile!=="full")throw new Error("Invalid runtime profile");
+      const coreReady=selectWasm(name=>fetchAsset(name,true)).then(async core=>({
+        backend:core.backend,native:await createEngine(core.bytes)
+      }));
+      const pythonReady=loadPyodide({indexURL:new URL("./vendor/pyodide/",import.meta.url).href}).then(async runtime=>{
+        if(profile==="full")await runtime.loadPackage("numpy");
+        return runtime;
+      });
+      const [core,facade,runtime]=await Promise.all([coreReady,fetchAsset("./ryu_torch.py"),pythonReady]);
+      py=runtime;
+      const native=core.native;
       py.registerJsModule("_ryu_native",native);
       py.FS.writeFile("/ryu_torch.py",facade);
       py.runPython("import sys; sys.path.insert(0, '/')");
       py.setStdout({batched:append}); py.setStderr({batched:append});
       state = "ready";
-      self.postMessage({type:"ready",initMs:performance.now()-begin,backend:core.backend});
+      self.postMessage({type:"ready",initMs:performance.now()-begin,backend:core.backend,profile});
     } catch(error) { fail(error); }
     return;
   }
