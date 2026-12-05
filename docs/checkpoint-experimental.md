@@ -39,7 +39,11 @@ The experimental API is started with `ryu serve-checkpoint` (Linux only).
 Set `RYU_BIND=127.0.0.1:8080`, `RYU_CHECKPOINT_SOCKET` to the trusted socket,
 `RYU_WORKERS=2`, `RYU_QUEUE=16`, and a unique `RYU_API_TOKEN` delivered as a
 secret to the unprivileged API. Match broker and API worker counts (1–4).
-Only CPU Torch requests with `memory_mib=1024` are supported. Do not publish
+Only CPU Torch requests with `memory_mib=1024` are supported. The API shares
+the ordinary service's authenticated rate and health-concurrency limits and
+same-account process lock. Run different engines under separate dedicated
+service identities and isolated runtime state; do not share a Docker daemon
+across independent operators. The checkpoint API remains opt-in. Do not publish
 this endpoint on the public internet. Existing `ryu serve` remains unchanged.
 
 Before any production cutover: verify runtime/image supply-chain assurance,
@@ -47,3 +51,9 @@ resource exhaustion and failure recovery on the target host, independent
 security review, host fleet capacity and operational monitoring; run
 same-host matched benchmarks versus the actual WASI workloads. Do not
 route production TenseiCode traffic here until those gates pass.
+
+
+The extended disposable CI validation now includes shared admission pressure,
+160 unique authenticated concurrent fixture executions, a bounded guest memory
+exhaustion case, and verified recovery. CI results apply only to the runner
+configuration; these checks must be repeated on the intended dedicated host.

@@ -44,12 +44,21 @@ def execute(code,stdin="",timeout=3000,memory=1024):
 
 
 def main():
+    time.sleep(1)  # health has a separate, deliberately small budget
     status,health=call("/health")
     assert status==200 and health["backend"]=="checkpoint"
     assert call("/v1/execute/torch",{"code":"pass"},auth=False)[0]==401
     assert call("/v1/execute/torch",{"code":"pass","memory_mib":512})[0]==422
     assert call("/v1/execute/torch",{"code":"pass","memory_mib":1024,"network":True})[0]==422
     assert call("/v1/execute/python",{"code":"pass","memory_mib":1024})[0]==404
+    # Saturate the service-wide request budget using rejected, non-executing
+    # requests. Invalid input must never reach the broker or evade admission.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+        statuses=list(pool.map(lambda i:call(
+            "/v1/execute" if i%2 else "/v1/execute/torch",
+            {"code":"pass","memory_mib":512})[0],range(64)))
+    assert set(statuses)<={422,429} and 429 in statuses,(statuses,)
+    time.sleep(3)  # allow full budget recovery
     prefix="from pathlib import Path; assert not Path('/tmp/previous').exists(); Path('/tmp/previous').write_text('private'); "
     workloads=[
         ("torch_grad",prefix+"import torch; x=torch.tensor([1.,2.,3.],requires_grad=True); (x*x).sum().backward(); print(x.grad.tolist())","", "[2.0, 4.0, 6.0]\n"),
@@ -78,6 +87,18 @@ def main():
           "jobs_per_second":round(len(results)/elapsed,3)}
     print("CHECKPOINT_HTTP_STRESS",json.dumps(data),flush=True)
 
+    # Additional sustained batches share the same broker and checkpoint.
+    # Never use untrusted external inputs or raise the configured worker cap.
+    all_ids={r[5] for r in results}
+    for batch in range(3):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            extended=list(pool.map(job,range(40)))
+        ids={r[5] for r in extended}
+        assert len(ids)==40 and not ids.intersection(all_ids)
+        all_ids.update(ids)
+    assert len(all_ids)==160
+    print("CHECKPOINT_SUSTAINED_OK",len(all_ids),flush=True)
+
     # Negative verdicts and failure recovery.
     r,_=execute("while True: pass",timeout=200)
     assert r["verdict"]=="time_limit_exceeded",r
@@ -99,6 +120,24 @@ assert all(name=='lo' for _,name in socket.if_nameindex())
 print('safe')
 """)
     assert r["verdict"]=="success" and r["stdout"]=="safe\n",r
+
+    # A bounded allocation exceeding the 1 GiB cgroup must not complete.
+    # Each touched allocation is guest-only; the host cgroup was checked
+    # independently by the broker before dispatch.
+    r,_=execute("""blocks=[]
+for _ in range(96):
+    chunk=bytearray(16*1024*1024)
+    for offset in range(0,len(chunk),4096):
+        chunk[offset]=1
+    blocks.append(chunk)
+print('unexpected-allocation-success')
+""",timeout=15000)
+    assert r["verdict"]=="memory_limit_exceeded" or (
+        r["verdict"]=="runtime_error" and "MemoryError" in r["stderr"]),r
+    assert "unexpected-allocation-success" not in r["stdout"]
+    r,_=execute("print('recovered')")
+    assert r["verdict"]=="success" and r["stdout"]=="recovered\n",r
+    print("CHECKPOINT_MEMORY_BOUND_OK",flush=True)
 
     # Abandoned HTTP request: job must still own cleanup and bounded admission.
     c=http.client.HTTPConnection("127.0.0.1",18090,timeout=.12)

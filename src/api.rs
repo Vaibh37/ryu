@@ -2,6 +2,7 @@ use crate::{
     engine::{Engine, MultiEngine},
     model::{EngineError, ExecuteRequest},
 };
+use axum::{extract::FromRequest, Extension};
 use axum::{
     extract::{DefaultBodyLimit, Path, Request, State},
     http::{header, HeaderMap, StatusCode},
@@ -10,11 +11,10 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use axum::{extract::FromRequest, Extension};
-use std::{sync::Arc, time::Duration};
-use tokio::sync::Semaphore;
 use serde_json::json;
+use std::{sync::{Arc, Mutex}, time::{Duration, Instant}};
 use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
 
 /// Limit concurrent execution-body reads before engine admission. All runtime
 /// routes on the same router share this gate. This is not a TCP connection limit.
@@ -44,22 +44,39 @@ impl<S: Send + Sync> FromRequest<S> for BoundedJson {
     type Rejection = Response;
 
     async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
-        let ingress = request.extensions().get::<Ingress>().cloned().ok_or_else(|| {
-            (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "execution ingress unavailable"}))).into_response()
-        })?;
+        let ingress = request
+            .extensions()
+            .get::<Ingress>()
+            .cloned()
+            .ok_or_else(|| {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"error": "execution ingress unavailable"})),
+                )
+                    .into_response()
+            })?;
         let _permit = ingress.slots.try_acquire_owned().map_err(|_| {
-            (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error": "execution ingress is full"}))).into_response()
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({"error": "execution ingress is full"})),
+            )
+                .into_response()
         })?;
         // The existing DefaultBodyLimit is retained by Json::from_request.
         // Do not apply this deadline to queued or running executions.
         match tokio::time::timeout(
             ingress.body_timeout,
             Json::<ExecuteRequest>::from_request(request, state),
-        ).await {
+        )
+        .await
+        {
             Ok(Ok(Json(value))) => Ok(Self(value)),
             Ok(Err(rejection)) => Err(rejection.into_response()),
-            Err(_) => Err((StatusCode::REQUEST_TIMEOUT,
-                Json(json!({"error": "execution request body deadline expired"}))).into_response()),
+            Err(_) => Err((
+                StatusCode::REQUEST_TIMEOUT,
+                Json(json!({"error": "execution request body deadline expired"})),
+            )
+                .into_response()),
         }
         // The permit drops on every exit, including cancellation. The engine
         // independently bounds admitted jobs and owns their cleanup.
@@ -105,8 +122,79 @@ impl ApiToken {
     }
 }
 
-async fn require_token(State(token): State<ApiToken>, request: Request, next: Next) -> Response {
-    if !token.accepts(request.headers()) {
+// Process-wide authenticated request budget shared by router clones.
+struct RateBucket {
+    capacity: f64,
+    tokens: f64,
+    refill_per_second: f64,
+    updated: Instant,
+}
+
+impl RateBucket {
+    fn new(capacity: f64, refill_per_second: f64, now: Instant) -> Self {
+        Self {
+            capacity,
+            tokens: capacity,
+            refill_per_second,
+            updated: now,
+        }
+    }
+
+    fn take(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.updated).as_secs_f64();
+        self.updated = now;
+        self.tokens = (self.tokens + elapsed * self.refill_per_second)
+            .min(self.capacity);
+
+        if self.tokens < 1.0 {
+            return false;
+        }
+
+        self.tokens -= 1.0;
+        true
+    }
+}
+
+struct AuthGate {
+    token: ApiToken,
+    requests: Mutex<RateBucket>,
+    health: Mutex<RateBucket>,
+    health_slots: Arc<Semaphore>,
+}
+
+impl AuthGate {
+    fn new(token: ApiToken) -> Self {
+        let now = Instant::now();
+
+        Self {
+            token,
+            requests: Mutex::new(RateBucket::new(32.0, 16.0, now)),
+            health: Mutex::new(RateBucket::new(2.0, 2.0, now)),
+            health_slots: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    fn allow(bucket: &Mutex<RateBucket>) -> bool {
+        bucket.lock()
+            .map(|mut state| state.take(Instant::now()))
+            .unwrap_or(false)
+    }
+}
+
+fn rate_limited(message: &'static str) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, "1")],
+        Json(json!({"error": message})),
+    ).into_response()
+}
+
+async fn require_token(
+    State(gate): State<Arc<AuthGate>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !gate.token.accepts(request.headers()) {
         return (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Bearer")],
@@ -114,6 +202,25 @@ async fn require_token(State(token): State<ApiToken>, request: Request, next: Ne
         )
             .into_response();
     }
+    if !AuthGate::allow(&gate.requests) {
+        return rate_limited("request rate limit exceeded");
+    }
+
+    let _health_permit = if request.uri().path() == "/health" {
+        let permit = match gate.health_slots.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => return rate_limited("health check already running"),
+        };
+
+        if !AuthGate::allow(&gate.health) {
+            return rate_limited("health check rate limit exceeded");
+        }
+
+        Some(permit)
+    } else {
+        None
+    };
+
     next.run(request).await
 }
 
@@ -122,11 +229,15 @@ pub fn router(engine: Engine, token: ApiToken) -> Router {
 }
 
 fn router_with_ingress(engine: Engine, token: ApiToken, ingress: Ingress) -> Router {
+    router_with_gate(engine, ingress, Arc::new(AuthGate::new(token)))
+}
+
+fn router_with_gate(engine: Engine, ingress: Ingress, gate: Arc<AuthGate>) -> Router {
     Router::new()
         .route("/v1/stats", get(stats))
         .route("/v1/execute", post(execute))
         .route("/health", get(health))
-        .route_layer(middleware::from_fn_with_state(token, require_token))
+        .route_layer(middleware::from_fn_with_state(gate, require_token))
         .layer(Extension(ingress))
         .layer(DefaultBodyLimit::max(512 * 1024))
         .with_state(engine)
@@ -138,7 +249,7 @@ pub fn multi_router(engine: MultiEngine, token: ApiToken) -> Router {
         .route("/v1/execute", post(multi_default))
         .route("/v1/execute/{runtime}", post(multi_execute))
         .route("/health", get(multi_health))
-        .route_layer(middleware::from_fn_with_state(token, require_token))
+        .route_layer(middleware::from_fn_with_state(Arc::new(AuthGate::new(token)), require_token))
         .layer(Extension(Ingress::new()))
         .layer(DefaultBodyLimit::max(512 * 1024))
         .with_state(engine)
@@ -152,7 +263,7 @@ pub fn checkpoint_router(engine: crate::checkpoint::CheckpointEngine, token: Api
         .route("/v1/execute", post(checkpoint_execute))
         .route("/v1/execute/torch", post(checkpoint_execute))
         .route("/health", get(checkpoint_health))
-        .route_layer(middleware::from_fn_with_state(token, require_token))
+        .route_layer(middleware::from_fn_with_state(Arc::new(AuthGate::new(token)), require_token))
         .layer(Extension(Ingress::new()))
         .layer(DefaultBodyLimit::max(512 * 1024))
         .with_state(engine)
@@ -257,6 +368,88 @@ mod tests {
     }
     fn authorization() -> String {
         format!("Bearer {TOKEN}")
+    }
+
+    #[test]
+    fn rate_bucket_refills_and_caps() {
+        let start = Instant::now();
+        let mut bucket = RateBucket::new(2.0, 2.0, start);
+
+        assert!(bucket.take(start));
+        assert!(bucket.take(start));
+        assert!(!bucket.take(start));
+        assert!(!bucket.take(start + Duration::from_millis(250)));
+        assert!(bucket.take(start + Duration::from_millis(500)));
+        assert!(!bucket.take(start + Duration::from_millis(500)));
+
+        let later = start + Duration::from_secs(60);
+        assert!(bucket.take(later));
+        assert!(bucket.take(later));
+        assert!(!bucket.take(later));
+    }
+
+    #[tokio::test]
+    async fn authenticated_rate_limit_is_shared_across_routes() {
+        let gate = Arc::new(AuthGate::new(token()));
+        *gate.requests.lock().unwrap() =
+            RateBucket::new(1.0, 0.0, Instant::now());
+
+        let app = router_with_gate(
+            Engine::new("python:3.11-slim".into(), 1, 0).unwrap(),
+            Ingress::new(),
+            gate,
+        );
+
+        let unauthorized = app.clone().oneshot(
+            Request::get("/health").body(Body::empty()).unwrap()
+        ).await.unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let stats = app.clone().oneshot(
+            Request::get("/v1/stats")
+                .header("authorization", authorization())
+                .body(Body::empty()).unwrap()
+        ).await.unwrap();
+        assert_eq!(stats.status(), StatusCode::OK);
+
+        let limited = app.oneshot(
+            Request::post("/v1/execute")
+                .header("authorization", authorization())
+                .header("content-type", "application/json")
+                .body(Body::from("malformed JSON")).unwrap()
+        ).await.unwrap();
+
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(limited.headers()[header::RETRY_AFTER], "1");
+    }
+
+    #[tokio::test]
+    async fn health_concurrency_is_bounded_before_docker() {
+        let gate = Arc::new(AuthGate::new(token()));
+        let held = gate.health_slots.clone().try_acquire_owned().unwrap();
+
+        let app = router_with_gate(
+            Engine::new("python:3.11-slim".into(), 1, 0).unwrap(),
+            Ingress::new(),
+            gate,
+        );
+
+        let health = app.clone().oneshot(
+            Request::get("/health")
+                .header("authorization", authorization())
+                .body(Body::empty()).unwrap()
+        ).await.unwrap();
+
+        assert_eq!(health.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let stats = app.oneshot(
+            Request::get("/v1/stats")
+                .header("authorization", authorization())
+                .body(Body::empty()).unwrap()
+        ).await.unwrap();
+
+        assert_eq!(stats.status(), StatusCode::OK);
+        drop(held);
     }
 
     #[test]
@@ -386,44 +579,94 @@ mod tests {
     #[tokio::test]
     async fn ingress_saturation_preserves_auth_stats_and_recovery() {
         let ingress = Ingress::new();
-        let held = ingress.slots.clone().try_acquire_many_owned(MAX_BODY_READS as u32).unwrap();
-        let app = router_with_ingress(Engine::new("python:3.11-slim".into(), 1, 0).unwrap(), token(), ingress.clone());
+        let held = ingress
+            .slots
+            .clone()
+            .try_acquire_many_owned(MAX_BODY_READS as u32)
+            .unwrap();
+        let app = router_with_ingress(
+            Engine::new("python:3.11-slim".into(), 1, 0).unwrap(),
+            token(),
+            ingress.clone(),
+        );
         let request = |auth: bool| {
             let mut req = Request::post("/v1/execute").header("content-type", "application/json");
-            if auth { req = req.header("authorization", authorization()); }
-            req.body(Body::from(r#"{"code":"pass","timeout_ms":999999}"#)).unwrap()
+            if auth {
+                req = req.header("authorization", authorization());
+            }
+            req.body(Body::from(r#"{"code":"pass","timeout_ms":999999}"#))
+                .unwrap()
         };
-        assert_eq!(app.clone().oneshot(request(false)).await.unwrap().status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(app.clone().oneshot(request(true)).await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
-        let stats = app.clone().oneshot(Request::get("/v1/stats").header("authorization", authorization()).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(
+            app.clone().oneshot(request(false)).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            app.clone().oneshot(request(true)).await.unwrap().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        let stats = app
+            .clone()
+            .oneshot(
+                Request::get("/v1/stats")
+                    .header("authorization", authorization())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(stats.status(), StatusCode::OK);
         drop(held);
-        assert_eq!(app.oneshot(request(true)).await.unwrap().status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            app.oneshot(request(true)).await.unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
         assert_eq!(ingress.slots.available_permits(), MAX_BODY_READS);
     }
 
     #[tokio::test]
     async fn stalled_body_times_out_and_releases_ingress() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let ingress = Ingress { slots: Arc::new(Semaphore::new(1)), body_timeout: Duration::from_millis(100) };
-        let app = router_with_ingress(Engine::new("python:3.11-slim".into(), 1, 0).unwrap(), token(), ingress.clone());
+        let ingress = Ingress {
+            slots: Arc::new(Semaphore::new(1)),
+            body_timeout: Duration::from_millis(100),
+        };
+        let app = router_with_ingress(
+            Engine::new("python:3.11-slim".into(), 1, 0).unwrap(),
+            token(),
+            ingress.clone(),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server_app = app.clone();
-        let server = tokio::spawn(async move { axum::serve(listener, server_app).await.unwrap(); });
+        let server = tokio::spawn(async move {
+            axum::serve(listener, server_app).await.unwrap();
+        });
         let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
         socket.write_all(format!("POST /v1/execute HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAuthorization: {}\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{{", authorization()).as_bytes()).await.unwrap();
         let mut line = String::new();
         let mut reader = BufReader::new(socket);
-        tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut line)).await.unwrap().unwrap();
-        assert!(line.starts_with("HTTP/1.1 408 "), "unexpected status: {line}");
+        tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            line.starts_with("HTTP/1.1 408 "),
+            "unexpected status: {line}"
+        );
         assert_eq!(ingress.slots.available_permits(), 1);
-        let response = app.oneshot(Request::post("/v1/execute")
-            .header("authorization", authorization()).header("content-type", "application/json")
-            .body(Body::from("malformed JSON")).unwrap()).await.unwrap();
+        let response = app
+            .oneshot(
+                Request::post("/v1/execute")
+                    .header("authorization", authorization())
+                    .header("content-type", "application/json")
+                    .body(Body::from("malformed JSON"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(ingress.slots.available_permits(), 1);
         server.abort();
     }
-
 }

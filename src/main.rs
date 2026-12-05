@@ -61,6 +61,60 @@ fn multi_config() -> Result<MultiConfig, Box<dyn Error>> {
     })
 }
 
+// Serialize executable entry points for the trusted service account.
+// Never delete the lock file while an instance may be running.
+fn acquire_process_lock() -> Result<std::fs::File, Box<dyn Error>> {
+    let home = env::var_os(if cfg!(windows) {
+        "LOCALAPPDATA"
+    } else {
+        "HOME"
+    }).ok_or("Cannot resolve service state directory")?;
+
+    let directory = if cfg!(windows) {
+        Path::new(&home).join("Ryu")
+    } else {
+        Path::new(&home).join(".local/share/Ryu")
+    };
+
+    std::fs::create_dir_all(&directory)?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join("daemon.lock"))?;
+
+    lock.try_lock().map_err(|_| {
+        "Ryū process lock unavailable; another instance may be active"
+    })?;
+
+    Ok(lock)
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {},
+                    _ = terminate.recv() => {},
+                }
+            }
+            Err(error) => {
+                tracing::error!(%error, "Cannot register shutdown signal");
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     tracing_subscriber::fmt()
@@ -82,6 +136,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             if !addr.ip().is_loopback() {
                 return Err("checkpoint service requires loopback binding".into());
             }
+            let _process_lock = acquire_process_lock()?;
             let socket = env::var("RYU_CHECKPOINT_SOCKET")
                 .map_err(|_| "RYU_CHECKPOINT_SOCKET is required")?;
             let engine = ryu_exec::checkpoint::CheckpointEngine::new(
@@ -91,7 +146,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let listener = tokio::net::TcpListener::bind(addr).await?;
             tracing::info!(%addr, "Ryū experimental checkpoint API listening");
             axum::serve(listener, api::checkpoint_router(engine, token))
-                .with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; })
+                .with_graceful_shutdown(shutdown_signal())
                 .await?;
         }
         [verb] if verb == "serve" => {
@@ -107,6 +162,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         .into(),
                 );
             }
+            let _process_lock = acquire_process_lock()?;
             if env::var("RYU_PROFILE").ok().as_deref() == Some("multi") {
                 let config = multi_config()?;
                 config.memory_ceiling_mib()?;
@@ -117,9 +173,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     MultiEngine::start_with_torch_refill_limit(config, torch_refill_limit).await?;
                 tracing::info!(%addr, "Ryu multi-runtime listening");
                 let served = axum::serve(listener, api::multi_router(multi.clone(), token))
-                    .with_graceful_shutdown(async {
-                        let _ = tokio::signal::ctrl_c().await;
-                    })
+                    .with_graceful_shutdown(shutdown_signal())
                     .await;
                 multi.shutdown().await?;
                 served?;
@@ -149,23 +203,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
             base.check_runtime().await?;
             let listener = tokio::net::TcpListener::bind(addr).await?;
+            base.require_empty_managed_daemon().await?;
             let engine = base.with_warm_pool(pool_size).await?;
             tracing::info!(%addr, "Ryu listening");
             let served = axum::serve(listener, api::router(engine.clone(), token))
-                .with_graceful_shutdown(async {
-                    let _ = tokio::signal::ctrl_c().await;
-                })
+                .with_graceful_shutdown(shutdown_signal())
                 .await;
             engine.shutdown().await?;
             served?;
         }
         [verb, file] if verb == "run" => {
+            let _process_lock = acquire_process_lock()?;
             let code = tokio::fs::read_to_string(Path::new(file)).await?;
             let engine = engine()?;
             if engine.ml_preload() {
                 return Err("ML preloading is serve-only; set RYU_ML_PRELOAD=0 for run".into());
             }
             engine.check_runtime().await?;
+            engine.require_empty_managed_daemon().await?;
             let result = engine
                 .execute(ExecuteRequest {
                     code,
