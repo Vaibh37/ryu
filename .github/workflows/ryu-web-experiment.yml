@@ -46,6 +46,25 @@ jobs:
             sleep 1
           done
           node web/tests/browser.mjs
+      - name: Benchmark NumPy versus Ryū in Chromium
+        run: |
+          set -euo pipefail
+          cp web/tests/bench-baseline-worker.mjs web/site/bench-baseline-worker.mjs
+          python3 web/scripts/serve.py > /tmp/ryu-web-bench-http.log 2>&1 &
+          server=$!
+          trap 'kill "$server" || true; rm -f web/site/bench-baseline-worker.mjs' EXIT
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8765/ >/dev/null; then break; fi
+            sleep 1
+          done
+          node web/tests/benchmark.mjs
+      - name: Archive raw benchmark samples
+        uses: actions/upload-artifact@v4
+        with:
+          name: ryu-web-benchmark-json
+          path: web/benchmark-results.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Package validated static demo
         uses: actions/upload-artifact@v4
         with:

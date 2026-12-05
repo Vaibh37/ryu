@@ -3,3 +3,6 @@ node_modules/
 site/vendor/
 site/ryu_web_core.wasm
 __pycache__/
+
+benchmark-results.json
+site/bench-baseline-worker.mjs

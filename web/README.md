@@ -74,3 +74,16 @@ Next research gates: bulk data transfer and numerical parity with actual
 PyTorch; WebGPU prototype (feature-detected, honest CPU fallback); more
 autograd operators; and a TenseiCode public-fixture-only preview behind a
 separate opt-in until independent review.
+
+## Reproducible browser benchmarks
+
+CI runs three float64 workloads (8,192-value MSE, 128×128 matmul, and
+4,096-value sigmoid/MSE backward) against same-version Pyodide/NumPy.
+NumPy uses the equivalent analytical derivative, not automatic differentiation.
+Three fresh workers per workload and engine each discard three warmups and
+measure 15 repetitions. Both paths take identical Python lists and return
+Python scalars/lists; kernel-only and full list-to-result timing are separate.
+Every output is checked against NumPy. Five new-context starts per engine
+measure time until ready (local static HTTP, not internet download speed).
+The CI run records raw samples, p50/p95 and machine/browser metadata. This
+is not a benchmark against native PyTorch, native Ryū or a deployed WASI judge.
