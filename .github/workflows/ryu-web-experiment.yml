@@ -27,12 +27,12 @@ jobs:
         run: cargo test --locked --manifest-path web/core/Cargo.toml
       - name: Compile scalar and SIMD128 WebAssembly
         run: |
-          RUSTFLAGS="-C target-feature=-simd128" cargo build --locked --release --target wasm32-unknown-unknown --manifest-path web/core/Cargo.toml
-          RUSTFLAGS="-C target-feature=+simd128" cargo build --locked --release --target wasm32-unknown-unknown --manifest-path web/core/Cargo.toml --target-dir web/core/target/simd
+          RUSTFLAGS="-C target-feature=-simd128 -C link-arg=--max-memory=134217728" cargo build --locked --release --target wasm32-unknown-unknown --manifest-path web/core/Cargo.toml
+          RUSTFLAGS="-C target-feature=+simd128 -C link-arg=--max-memory=134217728" cargo build --locked --release --target wasm32-unknown-unknown --manifest-path web/core/Cargo.toml --target-dir web/core/target/simd
       - name: Compile unpacked, unfused matrix and replay control
-        run: RUSTFLAGS="-C target-feature=+simd128" cargo build --locked --release --target wasm32-unknown-unknown --manifest-path web/core/Cargo.toml --target-dir web/core/target/previous --features previous-packing,previous-fusion
+        run: RUSTFLAGS="-C target-feature=+simd128 -C link-arg=--max-memory=134217728" cargo build --locked --release --target wasm32-unknown-unknown --manifest-path web/core/Cargo.toml --target-dir web/core/target/previous --features previous-packing,previous-fusion
       - name: Compile isolated automatic MSE fusion control
-        run: RUSTFLAGS="-C target-feature=+simd128" cargo build --locked --release --target wasm32-unknown-unknown --manifest-path web/core/Cargo.toml --target-dir web/core/target/pre-mse --features previous-mse
+        run: RUSTFLAGS="-C target-feature=+simd128 -C link-arg=--max-memory=134217728" cargo build --locked --release --target wasm32-unknown-unknown --manifest-path web/core/Cargo.toml --target-dir web/core/target/pre-mse --features previous-mse
       - name: Stage pinned Pyodide and verified NumPy packages
         working-directory: web
         run: |

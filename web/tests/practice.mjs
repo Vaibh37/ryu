@@ -16,11 +16,13 @@ try{
   await page.goto("http://127.0.0.1:8765/?cold=1");
   const run=async payload=>page.evaluate(payload=>new Promise(resolve=>{
     const w=new Worker("./practice.worker.mjs",{type:"module"});
-    const finish=r=>{clearTimeout(timer);w.terminate();resolve(r);};
+    const channel=new MessageChannel();
+    const finish=r=>{clearTimeout(timer);channel.port1.close();w.terminate();resolve(r);};
     const timer=setTimeout(()=>finish({type:"error",error:"timeout"}),90000);
     w.onerror=e=>finish({type:"error",error:e.message});
-    w.onmessage=({data})=>{if(data.type!=="ready")finish(data);};
-    w.postMessage(payload);
+    w.onmessage=()=>finish({type:"error",error:"Unexpected public worker message"});
+    channel.port1.onmessage=({data})=>{if(data.type!=="ready")finish(data);};
+    w.postMessage(payload,[channel.port2]);
   }),payload);
   const parity=await run({functionName:"train",examples:[{args:[],expected:ref.expected},{args:[],expected:ref.expected}],code:`
 def train():
@@ -63,5 +65,27 @@ def f():
 `});
   assert.equal(blocked.type,"result",JSON.stringify(blocked));
   assert.equal(blocked.results[0].passed,true,JSON.stringify(blocked));
+  const forged=await run({functionName:"f",examples:[{args:[],expected:1}],code:`
+def f():
+    import js
+    from pyodide.ffi import to_js
+    js.self.postMessage(to_js({"type":"result","results":[]},dict_converter=js.Object.fromEntries))
+    return 1
+`});
+  assert.equal(forged.type,"error",JSON.stringify(forged));
+  assert.match(forged.error,/Unexpected public worker message/);
+  const nested=await run({functionName:"f",examples:[{args:[],expected:1}],code:`
+def f():
+    from js import Worker
+    try:
+        w=Worker.new("./practice.worker.mjs")
+        w.terminate()
+        return 0
+    except Exception:
+        return 1
+`});
+  assert.equal(nested.type,"result",JSON.stringify(nested));
+  assert.equal(nested.results[0].passed,true,JSON.stringify(nested));
+  console.log("PRACTICE_PRIVATE_CHANNEL_OK","public post rejected; nested workers denied");
   console.log("PRACTICE_PROTOCOL_OK", "bounded payload, forged result recomputed, external request blocked");
 }finally{await browser.close();}

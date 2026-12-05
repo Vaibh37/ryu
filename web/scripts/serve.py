@@ -8,9 +8,10 @@ class Handler(SimpleHTTPRequestHandler):
         super().__init__(*args, directory=str(Path(__file__).resolve().parents[1] / "site"), **kw)
 
     def end_headers(self):
+        worker_policy = "worker-src 'none'" if self.path.split("?")[0] == "/practice.worker.mjs" else "worker-src 'self'"
         self.send_header("Content-Security-Policy",
                          "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; "
-                         "worker-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self'; "
+                         f"{worker_policy}; connect-src 'self'; style-src 'self'; img-src 'self'; "
                          "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")

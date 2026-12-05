@@ -35,10 +35,16 @@ async function asset(name,bytes=false){
 }
 export function installPracticeWorker(loadPyodide,pyodideURL){
   let claimed=false;
-  const send=self.postMessage.bind(self);
-  self.onmessage=async ({data})=>{
+  // Only the transferred, closure-private port can carry legitimate results.
+  // Python has access to worker-global JS APIs, including self.postMessage.
+  // A caller must treat every message on that public channel as a violation.
+  self.onmessage=async ({data,ports})=>{
     if(claimed)return;
     claimed=true;
+    self.onmessage=null;
+    if(ports.length!==1){self.close();return;}
+    const port=ports[0];
+    const send=port.postMessage.bind(port);
     let stdout="",stderr="";
     const append=(s,line)=>(s.length>=8000?s:(s+String(line).slice(0,8000)+"\n").slice(0,8000));
     try{
@@ -74,6 +80,8 @@ export function installPracticeWorker(loadPyodide,pyodideURL){
       send(sanitizePracticeMessage({type:"result",results,stdout,stderr,elapsedMs:performance.now()-start},request));
     }catch(err){
       send({type:"error",error:String(err?.message??err).slice(0,4000)});
+    }finally{
+      port.close();
     }
   };
 }
