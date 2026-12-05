@@ -6,7 +6,7 @@ use std::arch::wasm32::*;
 // B and C are contiguous. All callers' dimensions derive from checked Shapes.
 // In this module every vector load/store covers two elements within a
 // complete four-column tile; v128_load/store allow unaligned addresses.
-pub(super) fn accumulate(a:&[f64],b:&[f64],c:&mut [f64],m:usize,k:usize,n:usize,transposed:bool){
+pub(super) fn accumulate<const REDUCE_FIRST:bool>(a:&[f64],b:&[f64],c:&mut [f64],m:usize,k:usize,n:usize,transposed:bool){
     assert_eq!(a.len(),m*k);
     assert_eq!(b.len(),k*n);
     assert_eq!(c.len(),m*n);
@@ -25,14 +25,14 @@ pub(super) fn accumulate(a:&[f64],b:&[f64],c:&mut [f64],m:usize,k:usize,n:usize,
                 let c1=c0.add(n);
                 let c2=c1.add(n);
                 let c3=c2.add(n);
-                let mut z00=v128_load(c0.cast());
-                let mut z01=v128_load(c0.add(2).cast());
-                let mut z10=v128_load(c1.cast());
-                let mut z11=v128_load(c1.add(2).cast());
-                let mut z20=v128_load(c2.cast());
-                let mut z21=v128_load(c2.add(2).cast());
-                let mut z30=v128_load(c3.cast());
-                let mut z31=v128_load(c3.add(2).cast());
+                let mut z00=if REDUCE_FIRST{f64x2_splat(0.)}else{v128_load(c0.cast())};
+                let mut z01=if REDUCE_FIRST{f64x2_splat(0.)}else{v128_load(c0.add(2).cast())};
+                let mut z10=if REDUCE_FIRST{f64x2_splat(0.)}else{v128_load(c1.cast())};
+                let mut z11=if REDUCE_FIRST{f64x2_splat(0.)}else{v128_load(c1.add(2).cast())};
+                let mut z20=if REDUCE_FIRST{f64x2_splat(0.)}else{v128_load(c2.cast())};
+                let mut z21=if REDUCE_FIRST{f64x2_splat(0.)}else{v128_load(c2.add(2).cast())};
+                let mut z30=if REDUCE_FIRST{f64x2_splat(0.)}else{v128_load(c3.cast())};
+                let mut z31=if REDUCE_FIRST{f64x2_splat(0.)}else{v128_load(c3.add(2).cast())};
                 for p in 0..k{
                     let ai=ap.add(i*row+p*depth);
                     let x0=f64x2_splat(*ai);
@@ -51,6 +51,16 @@ pub(super) fn accumulate(a:&[f64],b:&[f64],c:&mut [f64],m:usize,k:usize,n:usize,
                     z30=f64x2_add(z30,f64x2_mul(x3,y0));
                     z31=f64x2_add(z31,f64x2_mul(x3,y1));
                 }
+                if REDUCE_FIRST{
+                    z00=f64x2_add(v128_load(c0.cast()),z00);
+                    z01=f64x2_add(v128_load(c0.add(2).cast()),z01);
+                    z10=f64x2_add(v128_load(c1.cast()),z10);
+                    z11=f64x2_add(v128_load(c1.add(2).cast()),z11);
+                    z20=f64x2_add(v128_load(c2.cast()),z20);
+                    z21=f64x2_add(v128_load(c2.add(2).cast()),z21);
+                    z30=f64x2_add(v128_load(c3.cast()),z30);
+                    z31=f64x2_add(v128_load(c3.add(2).cast()),z31);
+                }
                 v128_store(c0.cast(),z00);v128_store(c0.add(2).cast(),z01);
                 v128_store(c1.cast(),z10);v128_store(c1.add(2).cast(),z11);
                 v128_store(c2.cast(),z20);v128_store(c2.add(2).cast(),z21);
@@ -62,6 +72,14 @@ pub(super) fn accumulate(a:&[f64],b:&[f64],c:&mut [f64],m:usize,k:usize,n:usize,
     for i in 0..m{
         let first=if i<tiled_m{tiled_n}else{0};
         if first==n{continue;}
+        if REDUCE_FIRST{
+            for j in first..n{
+                let mut sum=0.;
+                for p in 0..k{sum+=a[i*row+p*depth]*b[p*n+j];}
+                c[i*n+j]+=sum;
+            }
+            continue;
+        }
         for p in 0..k{
             let x=a[i*row+p*depth];
             for (z,&y) in c[i*n+first..(i+1)*n].iter_mut().zip(&b[p*n+first..(p+1)*n]){

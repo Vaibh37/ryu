@@ -29,8 +29,8 @@ jobs:
         run: |
           RUSTFLAGS="-C target-feature=-simd128" cargo build --locked --release --target wasm32-unknown-unknown --manifest-path web/core/Cargo.toml
           RUSTFLAGS="-C target-feature=+simd128" cargo build --locked --release --target wasm32-unknown-unknown --manifest-path web/core/Cargo.toml --target-dir web/core/target/simd
-      - name: Compile same-run matrix control
-        run: RUSTFLAGS="-C target-feature=+simd128" cargo build --locked --release --target wasm32-unknown-unknown --manifest-path web/core/Cargo.toml --target-dir web/core/target/legacy --features legacy-matrix
+      - name: Compile previous validated gradient and replay control
+        run: RUSTFLAGS="-C target-feature=+simd128" cargo build --locked --release --target wasm32-unknown-unknown --manifest-path web/core/Cargo.toml --target-dir web/core/target/previous --features previous-gradients
       - name: Stage pinned Pyodide and verified NumPy packages
         working-directory: web
         run: |
@@ -39,7 +39,7 @@ jobs:
           npx playwright install --with-deps chromium
       - name: Test WebAssembly ABI directly
         run: node web/tests/native.mjs
-      - name: A/B previous versus register-blocked matrix kernels
+      - name: A/B previous versus optimized gradients and replay
         run: node web/tests/matrix-control.mjs
       - name: Actual Chromium Python, NumPy and Ryū graph
         run: |

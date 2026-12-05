@@ -87,7 +87,7 @@ measure 15 repetitions. Both paths take identical Python lists and return
 Python scalars/lists; kernel-only and full list-to-result timing are separate.
 The original three list-based workloads are retained; an additional three use
 contiguous ndarray inputs and independent scalar/ndarray results in both engines.
-A seventh case measures 128×128 matmul plus both input gradients; an eighth measures 256×256 matmul.
+A seventh case measures 128×128 matmul plus both input gradients; the eighth and ninth measure 256×256 forward and forward plus both gradients.
 Every output is checked against NumPy. Five new-context starts per engine
 measure time until ready (local static HTTP, not internet download speed).
 The CI run records raw samples, p50/p95 and machine/browser metadata. This
@@ -130,8 +130,7 @@ Live nodes/values are measured via graph_stats(), not browser RSS. A demo
 trains XOR for 1,000 epochs with a fixed six-leaf persistent graph.
 Three independent training runs per model and engine compare eager Ryū,
 compiled Ryū and the same NumPy analytical-gradient algorithm, including
-all trained parameters and every prediction. Both XOR and a larger
-128×16 → 32-hidden → 4-output synthetic dense regression model are tested.
+all trained parameters and every prediction. XOR, 128×16 → 32-hidden → 4-output regression, and a deeper 256×32 → 64 → 32 → 8 regression network (4,456 trainable parameters, 2,048 predictions) are tested.
 
 The UI prepares at most one unused worker, skipping hidden tabs/low-memory
 devices; an unused worker expires after 30s. A claimed worker executes exactly
@@ -139,7 +138,7 @@ once and is terminated. Cold initialization is still paid in advance; benchmark
 reports five separate prewarmed click-to-ready and click-to-result measurements.
 Use ?cold=1 for comparison with previous cold measurements.
 
-### Compiled training tape (0.3 experimental)
+### Compiled training tape (0.4 experimental)
 
 Within a single graph scope, construct a scalar loss once and call:
 
@@ -174,10 +173,32 @@ weight-gradient kernel reads a logical transpose of the input without copying.
 Odd dimensions use disjoint scalar tails. The scalar module and tiny matrices
 retain the previous row-streamed kernels.
 
+### Full SIMD adjoints and scheduled replay (0.4)
+
+Both matrix adjoints now use register blocking on SIMD128. For dA = dC Bᵀ,
+a bounded scratch buffer packs the transposed weights before the multiply.
+The compiled tape reserves the largest required scratch capacity before any
+training steps; the eager path reuses it within one backward pass. A dot
+product is reduced from zero and summed into the existing adjoint once, so
+shared branches retain the original floating-point contribution order.
+Odd dimensions use disjoint scalar tails. Shape-specialized elementwise
+adjoints use contiguous buffers and ordered scalar/row reductions instead of
+checking broadcast/opcode cases per element. Scalar fallback is preserved.
+
+The captured tape precomputes its forward/reverse traversal and retains
+parameter-independent operations from initial capture; only dependent
+operations replay each step. The initial forward computation is reused.
+Work limits remain conservative and unchanged. Tests verify repeated fit,
+constant expressions, broadcast combinations, exact fan-out gradients and
+transactional failure behavior.
+
 CI also builds an otherwise identical SIMD128 module with the
-`legacy-matrix` feature enabled. A direct WASM A/B test alternates those
-modules on one runner for 128×128 and 256×256 forward, 128×128 forward plus
-both gradients, and 200-step dense training. It records independent raw
-samples in `matrix-control-results.json`; the direct ABI timings exclude
-Python and browser startup and are separate from the Chromium results.
-Both modules' training parameter values and loss must agree.
+`previous-gradients` feature (the last validated 0.3 adjoints/replay). A
+direct WASM A/B alternates the old and new builds for 128/256 square forward,
+both gradients, broadcast/sigmoid backward, dense 200-step and deep 80-step
+training, and 100-step training with a fixed preprocessing projection.
+It records raw samples in `matrix-control-results.json`; these direct ABI
+timings exclude Python/browser startup and are separate from Chromium.
+Both builds' training parameter values and loss must agree. The historical
+`legacy-matrix` feature remains available for the row-streamed forward
+control (combine with `previous-gradients` to disable the newer adjoints).

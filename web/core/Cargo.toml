@@ -11,6 +11,8 @@ crate-type = ["cdylib", "rlib"]
 [features]
 # Benchmark control: the previous row-streamed matrix kernels.
 legacy-matrix = []
+# Control: last validated register-blocked build with old adjoints and replay.
+previous-gradients = []
 
 [profile.release]
 opt-level = 3

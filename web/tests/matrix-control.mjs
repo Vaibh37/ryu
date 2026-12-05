@@ -1,39 +1,48 @@
-// Same-run A/B: previous streamed SIMD kernels vs new register-blocked SIMD.
-// Both modules use identical compiler flags and graph API, only the kernels differ.
+// Same-run A/B against the last validated register-blocked Ryū release.
+// Same compiler flags and ABI; previous-gradients disables the new adjoints
+// and compiled replay scheduling. All timings are direct WASM, not Python.
 import assert from "node:assert/strict";
 import {readFile,writeFile} from "node:fs/promises";
 import {createEngine} from "../site/native.mjs";
-const legacy = await readFile(new URL("../core/target/legacy/wasm32-unknown-unknown/release/ryu_web_core.wasm",import.meta.url));
-const blocked = await readFile(new URL("../site/ryu_web_core_simd.wasm",import.meta.url));
-const modules={legacy,blocked};
+const previous=await readFile(new URL("../core/target/previous/wasm32-unknown-unknown/release/ryu_web_core.wasm",import.meta.url));
+const optimized=await readFile(new URL("../site/ryu_web_core_simd.wasm",import.meta.url));
+const modules={previous,optimized};
+const order=round=>round%2?["optimized","previous"]:["previous","optimized"];
 const results={};
 const stats=xs=>{const s=[...xs].sort((a,b)=>a-b);return {n:s.length,p50:s[Math.floor(s.length/2)],p95:s[Math.ceil(s.length*.95)-1]};};
 const fixture=(size,seed)=>Float64Array.from({length:size},(_,i)=>((i*seed)%127-63)/64);
+const make=(w,m,n,req,seed)=>w.create(2,m,n,req,fixture(m*n,seed));
+const read=(w,id)=>{
+  const value=new Float64Array(w.shape(id).reduce((a,b)=>a*b,1));
+  w.copy_values(id,value);return [...value];
+};
+function forward(n){return w=>{
+  const a=make(w,n,n,false,17),b=make(w,n,n,false,31);
+  return()=>{const t=w.begin_scope();w.binary(4,a,b);w.end_scope(t);};
+};}
+function gradient(n){return w=>{
+  const a=fixture(n*n,17),b=fixture(n*n,31);
+  return()=>{const t=w.begin_scope();
+    const aa=w.create(2,n,n,true,a),bb=w.create(2,n,n,true,b);
+    const m=w.binary(4,aa,bb),loss=w.unary(1,m);
+    w.backward(loss);w.end_scope(t);};
+};}
 const kernels={
-  matmul128(w){
-    const a=w.create(2,128,128,false,fixture(128*128,17));
-    const b=w.create(2,128,128,false,fixture(128*128,31));
-    return()=>{const t=w.begin_scope();const out=w.binary(4,a,b);
-      w.end_scope(t);return out;};
-  },
-  matmul256(w){
-    const a=w.create(2,256,256,false,fixture(256*256,17));
-    const b=w.create(2,256,256,false,fixture(256*256,31));
-    return()=>{const t=w.begin_scope();const out=w.binary(4,a,b);
-      w.end_scope(t);return out;};
-  },
-  gradient128(w){
-    const a=fixture(128*128,17),b=fixture(128*128,31);
+  matmul128:forward(128),matmul256:forward(256),
+  gradient128:gradient(128),gradient256:gradient(256),
+  broadcast_backward(w){
+    const x=fixture(256*64,17),y=fixture(64,31);
     return()=>{const t=w.begin_scope();
-      const aa=w.create(2,128,128,true,a),bb=w.create(2,128,128,true,b);
-      const m=w.binary(4,aa,bb), loss=w.unary(1,m);
+      const a=w.create(2,256,64,true,x),b=w.create(1,64,1,true,y);
+      const d=w.binary(3,a,b),s=w.unary(4,d);
+      const loss=w.unary(2,w.binary(3,s,s));
       w.backward(loss);w.end_scope(t);};
   },
 };
 for(const [name,build] of Object.entries(kernels)){
-  const samples={legacy:[],blocked:[]};
+  const samples={previous:[],optimized:[]};
   for(let round=0;round<3;round++){
-    for(const kind of round%2?["blocked","legacy"]:["legacy","blocked"]){
+    for(const kind of order(round)){
       const w=await createEngine(modules[kind]),run=build(w);
       for(let i=0;i<5;i++)run();
       for(let i=0;i<15;i++){const t=performance.now();run();samples[kind].push(performance.now()-t);}
@@ -41,41 +50,53 @@ for(const [name,build] of Object.entries(kernels)){
   }
   results[name]={samples,summary:Object.fromEntries(Object.entries(samples).map(([k,x])=>[k,stats(x)]))};
 }
-// Identical full training graphs from the direct ABI to isolate kernel changes
-// from Python/JS overhead. Fixture creation and parity checks are not timed.
-const dense={legacy:[],blocked:[]};
-let reference;
-for(let round=0;round<3;round++){
-  for(const kind of round%2?["blocked","legacy"]:["legacy","blocked"]){
-    for(let rep=0;rep<3;rep++){
-      const w=await createEngine(modules[kind]);
-      const x=w.create(2,128,16,false,fixture(128*16,17));
-      const target=w.create(2,128,4,false,fixture(128*4,31));
-      const W=w.create(2,16,32,true,Float64Array.from(fixture(16*32,13),x=>x*.15));
-      const b=w.create(1,32,1,true,new Float64Array(32));
-      const V=w.create(2,32,4,true,Float64Array.from(fixture(32*4,7),x=>x*.15));
-      const c=w.create(1,4,1,true,new Float64Array(4));
-      const start=performance.now(),token=w.begin_scope();
-      const hidden=w.unary(3,w.binary(1,w.binary(4,x,W),b));
-      const output=w.binary(1,w.binary(4,hidden,V),c);
-      const err=w.binary(2,output,target);
-      const loss=w.unary(2,w.binary(3,err,err));
-      const initial=w.item(loss),final=w.fit(loss,200,.03);
-      w.end_scope(token);
-      const elapsed=performance.now()-start;
-      assert(final<initial);
-      assert.equal(w.live_nodes(),6);
-      const params=[W,b,V,c].flatMap(id=>{
-        const value=new Float64Array(w.shape(id).reduce((a,b)=>a*b,1));
-        w.copy_values(id,value);return [...value];
-      });
-      if(!reference)reference={final,params};
-      assert(Math.abs(reference.final-final)<1e-10);
-      assert(params.every((v,i)=>Math.abs(v-reference.params[i])<1e-10));
-      dense[kind].push(elapsed);
+function training(w,rows,widths,steps,projection=false){
+  const x=make(w,rows,widths[0],false,17);
+  const target=make(w,rows,widths.at(-1),false,31);
+  const params=[];
+  for(let i=0;i<widths.length-1;i++){
+    const [k,n]=widths.slice(i,i+2);
+    const vals=Float64Array.from(fixture(k*n,13+i*2),x=>x*.15);
+    params.push(w.create(2,k,n,true,vals),w.create(1,n,1,true,new Float64Array(n)));
+  }
+  let proj;
+  if(projection)proj=make(w,widths[0],widths[0],false,19);
+  const nLeaves=w.live_nodes(),nValues=w.live_values();
+  const start=performance.now(),token=w.begin_scope();
+  let hidden=projection?w.binary(4,x,proj):x;
+  for(let i=0;i<params.length;i+=2){
+    hidden=w.binary(1,w.binary(4,hidden,params[i]),params[i+1]);
+    if(i<params.length-2)hidden=w.unary(3,hidden);
+  }
+  const err=w.binary(2,hidden,target);
+  const loss=w.unary(2,w.binary(3,err,err));
+  const initial=w.item(loss),final=w.fit(loss,steps,projection ? .001 : .03);
+  w.end_scope(token);
+  const elapsed=performance.now()-start;
+  assert(final<initial,JSON.stringify({initial,final,widths}));
+  assert.equal(w.live_nodes(),nLeaves);
+  assert.equal(w.live_values(),nValues);
+  return {elapsed,final,params:params.flatMap(id=>read(w,id))};
+}
+const models={
+  dense200:[128,[16,32,4],200,false],
+  deep80:[256,[32,64,32,8],80,false],
+  fixed_projection100:[128,[64,4],100,true],
+};
+for(const [name,args] of Object.entries(models)){
+  const samples={previous:[],optimized:[]};let reference;
+  for(let round=0;round<3;round++){
+    for(const kind of order(round)){
+      for(let rep=0;rep<3;rep++){
+        const current=training(await createEngine(modules[kind]),...args);
+        if(!reference)reference=current;
+        assert(Math.abs(reference.final-current.final)<1e-10);
+        assert(current.params.every((v,i)=>Math.abs(v-reference.params[i])<1e-10));
+        samples[kind].push(current.elapsed);
+      }
     }
   }
+  results[name]={samples,summary:Object.fromEntries(Object.entries(samples).map(([k,x])=>[k,stats(x)]))};
 }
-results.dense200={samples:dense,summary:Object.fromEntries(Object.entries(dense).map(([k,x])=>[k,stats(x)]))};
 console.log("MATRIX_CONTROL "+JSON.stringify(Object.fromEntries(Object.entries(results).map(([k,v])=>[k,v.summary]))));
 await writeFile(new URL("../matrix-control-results.json",import.meta.url),JSON.stringify(results,null,2)+"\n");

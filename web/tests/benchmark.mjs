@@ -4,10 +4,10 @@ import {chromium} from "playwright";
 import os from "node:os";
 
 const listCases = ["mse", "matmul", "sigmoid_backward"];
-const cases = [...listCases, ...listCases.map(c=>c+"_ndarray"),"matmul_backward_ndarray","matmul_256_ndarray"];
+const cases = [...listCases, ...listCases.map(c=>c+"_ndarray"),"matmul_backward_ndarray","matmul_256_ndarray","matmul_backward_256_ndarray"];
 const engines = ["numpy", "ryu"];
 const trainEngines = ["numpy","ryu","compiled"];
-const models=["xor","dense"];
+const models=["xor","dense","deep"];
 const origin = "http://127.0.0.1:8765";
 const program = await readFile(new URL("./benchmark.py",import.meta.url),"utf8");
 const trainingProgram = await readFile(new URL("./training.py",import.meta.url),"utf8");
@@ -111,7 +111,7 @@ try {
           const line=res.output.split("\n").find(x=>x.startsWith("TRAIN_PAYLOAD "));
           assert(line,res.output);
           const data=JSON.parse(line.slice("TRAIN_PAYLOAD ".length));
-          assert.equal(data.epochs,model==="xor"?1000:200);
+          assert.equal(data.epochs,{xor:1000,dense:200,deep:80}[model]);
           assert(data.loss<data.initial_loss);
           assert(data.max_parameter_error<1e-8 && data.max_prediction_error<1e-8);
           report.training[model][engine].push(data);
@@ -136,5 +136,5 @@ try {
       ["kernel_ms","total_ms","input_ms","output_ms"].map(k=>[k,stats(report.cases[c][e].map(x=>x[k]))]))]))]))};
   console.log("BENCHMARK_SUMMARY "+JSON.stringify(report.summary));
   await writeFile(new URL("../benchmark-results.json",import.meta.url),JSON.stringify(report,null,2)+"\n");
-  console.log("BENCHMARK_OK: validated all "+(cases.length*2*45)+" measured workload samples; 10 cold starts, 5 prewarmed clicks, 10800 training epochs");
+  console.log("BENCHMARK_OK: validated all "+(cases.length*2*45)+" measured workload samples; 10 cold starts, 5 prewarmed clicks, 11520 training epochs");
 }finally{await browser.close();}

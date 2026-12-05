@@ -2,6 +2,8 @@
 //! No OS access, dependencies, native PyTorch or production security boundary.
 use std::cell::RefCell;
 mod plan;
+#[cfg(not(feature="previous-gradients"))]
+mod grad;
 #[cfg(all(target_arch="wasm32",target_feature="simd128",not(feature="legacy-matrix")))]
 mod simd;
 
@@ -37,6 +39,7 @@ impl Shape {
         else if rhs.rank == 2 && self.rank == 1 && rhs.d1 == self.d0 { Ok(rhs) }
         else { Err(Error::Shape) }
     }
+    #[cfg(feature="previous-gradients")]
     fn index(self, i: usize) -> usize {
         match self.rank { 0 => 0, 1 => if i < self.d0 { i } else { i % self.d0 }, _ => i }
     }
@@ -49,7 +52,7 @@ fn matmul_into(a:&[f64],b:&[f64],out:&mut [f64],m:usize,k:usize,n:usize) {
     out.fill(0.);
     #[cfg(all(target_arch="wasm32",target_feature="simd128",not(feature="legacy-matrix")))]
     if m>=4 && k>=4 && n>=4{
-        simd::accumulate(a,b,out,m,k,n,false);
+        simd::accumulate::<false>(a,b,out,m,k,n,false);
         return;
     }
     let tiled=(m/4)*4;
@@ -76,7 +79,7 @@ fn matmul_into(a:&[f64],b:&[f64],out:&mut [f64],m:usize,k:usize,n:usize) {
 fn matmul_grad_b(a:&[f64],g:&[f64],db:&mut[f64],_m:usize,k:usize,n:usize){
     #[cfg(all(target_arch="wasm32",target_feature="simd128",not(feature="legacy-matrix")))]
     if k>=4 && _m>=4 && n>=4{
-        simd::accumulate(a,g,db,k,_m,n,true);
+        simd::accumulate::<false>(a,g,db,k,_m,n,true);
         return;
     }
     for (arow,grow) in a.chunks_exact(k).zip(g.chunks_exact(n)){
@@ -85,6 +88,34 @@ fn matmul_grad_b(a:&[f64],g:&[f64],db:&mut[f64],_m:usize,k:usize,n:usize){
         }
     }
 }
+
+// dA=dC*B^T. Pack the transposed weights into caller-owned reusable scratch.
+// Compute each dot from zero, then add once to the existing adjoint, just as
+// the scalar implementation does (observable for shared graph branches).
+fn matmul_grad_a(b:&[f64],g:&[f64],da:&mut[f64],_m:usize,k:usize,n:usize,_scratch:&mut Vec<f64>){
+    #[cfg(all(target_arch="wasm32",target_feature="simd128",not(feature="legacy-matrix"),not(feature="previous-gradients")))]
+    if _m>=4 && k>=4 && n>=4{
+        _scratch.resize(k*n,0.);
+        // Small blocks keep both source and destination reasonably local.
+        for i in (0..k).step_by(16){
+            for j in (0..n).step_by(16){
+                for r in i..(i+16).min(k){
+                    for c in j..(j+16).min(n){
+                        _scratch[c*k+r]=b[r*n+c];
+                    }
+                }
+            }
+        }
+        simd::accumulate::<true>(g,_scratch,da,_m,n,k,false);
+        return;
+    }
+    for (grow,darow) in g.chunks_exact(n).zip(da.chunks_exact_mut(k)){
+        for (brow,dx) in b.chunks_exact(n).zip(darow){
+            *dx+=grow.iter().zip(brow).map(|(&v,&y)|v*y).sum::<f64>();
+        }
+    }
+}
+
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,12 +276,14 @@ impl Engine {
         // backward (overflow, worker cancellation) cannot partially update leaves.
         let mut adjoints: Vec<Option<Vec<f64>>> = (0..self.nodes.len()).map(|_| None).collect();
         adjoints[root] = Some(vec![1.]);
+        #[cfg(feature="previous-gradients")]
         fn add(adj: &mut [Option<Vec<f64>>], nodes: &[Node], id: usize, index: usize, value: f64) {
             if nodes[id].requires_grad {
                 let g = adj[id].get_or_insert_with(|| vec![0.; nodes[id].shape.len()]);
                 g[index] += value;
             }
         }
+        let mut scratch=Vec::new();
         for id in (0..=root).rev() {
             let Some(g) = adjoints[id].take() else { continue; };
             if !g.iter().all(|x| x.is_finite()) { return Err(Error::NonFinite); }
@@ -259,6 +292,7 @@ impl Engine {
                 Op::Leaf => { adjoints[id] = Some(g); }
                 Op::Add(a,b) | Op::Sub(a,b) | Op::Mul(a,b) => {
                     let lhs = &self.nodes[a]; let rhs = &self.nodes[b];
+                    #[cfg(feature="previous-gradients")]
                     for (i, &v) in g.iter().enumerate() {
                         let ia = lhs.shape.index(i); let ib = rhs.shape.index(i);
                         let (da,db) = match node.op {
@@ -268,6 +302,22 @@ impl Engine {
                         add(&mut adjoints,&self.nodes,a,ia,da);
                         add(&mut adjoints,&self.nodes,b,ib,db);
                     }
+                    #[cfg(not(feature="previous-gradients"))]
+                    {
+                        if lhs.requires_grad{
+                            let da=adjoints[a].get_or_insert_with(||vec![0.;lhs.data.len()]);
+                            if matches!(node.op,Op::Mul(..)){grad::multiply(da,lhs.shape,&g,rhs);}
+                            else{grad::linear::<false>(da,lhs.shape,&g);}
+                        }
+                        if rhs.requires_grad{
+                            let db=adjoints[b].get_or_insert_with(||vec![0.;rhs.data.len()]);
+                            match node.op{
+                                Op::Mul(..)=>grad::multiply(db,rhs.shape,&g,lhs),
+                                Op::Sub(..)=>grad::linear::<true>(db,rhs.shape,&g),
+                                _=>grad::linear::<false>(db,rhs.shape,&g),
+                            }
+                        }
+                    }
                 }
                 Op::Matmul(a,b) => {
                     let lhs = &self.nodes[a]; let rhs = &self.nodes[b];
@@ -276,11 +326,7 @@ impl Engine {
                     // once, skip unneeded operands, and walk contiguous rows.
                     if lhs.requires_grad {
                         let da = adjoints[a].get_or_insert_with(|| vec![0.; m*k]);
-                        for (grow, darow) in g.chunks_exact(n).zip(da.chunks_exact_mut(k)) {
-                            for (brow, dx) in rhs.data.chunks_exact(n).zip(darow) {
-                                *dx += grow.iter().zip(brow).map(|(&v,&y)| v*y).sum::<f64>();
-                            }
-                        }
+                        matmul_grad_a(&rhs.data,&g,da,m,k,n,&mut scratch);
                     }
                     if rhs.requires_grad {
                         let db = adjoints[b].get_or_insert_with(|| vec![0.; k*n]);
@@ -290,13 +336,31 @@ impl Engine {
                 Op::Sum(a) | Op::Mean(a) => {
                     let len = self.nodes[a].shape.len();
                     let v = if matches!(node.op,Op::Mean(..)) { g[0] / len as f64 } else { g[0] };
+                    #[cfg(feature="previous-gradients")]
                     for i in 0..len { add(&mut adjoints,&self.nodes,a,i,v); }
+                    #[cfg(not(feature="previous-gradients"))]
+                    if self.nodes[a].requires_grad{
+                        let da=adjoints[a].get_or_insert_with(||vec![0.;len]);
+                        for d in da{*d+=v;}
+                    }
                 }
                 Op::Relu(a) | Op::Sigmoid(a) => {
+                    #[cfg(feature="previous-gradients")]
                     for (i,&v) in g.iter().enumerate() {
                         let factor = if matches!(node.op,Op::Relu(..)) { if self.nodes[a].data[i] > 0. { 1. } else { 0. } }
                         else { node.data[i] * (1. - node.data[i]) };
                         add(&mut adjoints,&self.nodes,a,i,v*factor);
+                    }
+                    #[cfg(not(feature="previous-gradients"))]
+                    if self.nodes[a].requires_grad{
+                        let da=adjoints[a].get_or_insert_with(||vec![0.;self.nodes[a].data.len()]);
+                        if matches!(node.op,Op::Relu(..)){
+                            for ((d,&v),&x) in da.iter_mut().zip(&g).zip(&self.nodes[a].data){
+                                *d+=v*if x>0.{1.}else{0.};
+                            }
+                        }else{
+                            for ((d,&v),&y) in da.iter_mut().zip(&g).zip(&node.data){*d+=v*(y*(1.-y));}
+                        }
                     }
                 }
             }
@@ -477,6 +541,33 @@ mod tests {
         let m=e.binary(4,x,x).unwrap(); let l=e.unary(1,m).unwrap();
         e.backward(l).unwrap();
         assert_eq!(e.nodes[x].grad.as_deref(),Some(&[7.,11.,9.,13.][..]));
+    }
+    #[test] fn broadcast_backward_all_supported_shapes_and_orders(){
+        let shapes=[Shape::scalar(),Shape::new(1,4,1).unwrap(),Shape::new(2,3,4).unwrap(),Shape::new(2,1,4).unwrap()];
+        for sa in shapes{for sb in shapes{
+            let Ok(out)=sa.broadcast(sb)else{continue;};
+            for code in 1..=3{
+                let mut e=Engine::default();
+                let aa:Vec<_>=(0..sa.len()).map(|i|(i as f64-3.)/4.).collect();
+                let bb:Vec<_>=(0..sb.len()).map(|i|(i as f64+1.)/8.).collect();
+                let a=e.leaf(sa,aa.clone(),true).unwrap();let b=e.leaf(sb,bb.clone(),true).unwrap();
+                let value=e.binary(code,a,b).unwrap();
+                let weights:Vec<_>=(0..out.len()).map(|i|(i as f64-2.)/4.).collect();
+                let w=e.leaf(out,weights.clone(),false).unwrap();
+                let z=e.binary(3,value,w).unwrap();let loss=e.unary(1,z).unwrap();
+                e.backward(loss).unwrap();
+                let mut ga=vec![0.;sa.len()];let mut gb=vec![0.;sb.len()];
+                for i in 0..out.len(){
+                    let ia=if sa.rank==0{0}else if sa.rank==1{i%sa.d0}else{i};
+                    let ib=if sb.rank==0{0}else if sb.rank==1{i%sb.d0}else{i};
+                    let g=weights[i];
+                    ga[ia]+=if code==3{g*bb[ib]}else{g};
+                    gb[ib]+=if code==3{g*aa[ia]}else if code==2{-g}else{g};
+                }
+                assert_eq!(e.nodes[a].grad.as_ref().unwrap(),&ga);
+                assert_eq!(e.nodes[b].grad.as_ref().unwrap(),&gb);
+            }
+        }}
     }
     #[test] fn optimizer_rejects_overflow_atomically() {
         let mut e=Engine::default();

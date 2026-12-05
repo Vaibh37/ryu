@@ -22,6 +22,37 @@ with torch.graph_scope():
     print("predictions:", p.tolist())
 print("training ms:", round((time.perf_counter()-start)*1000, 3))
 print("live graph:", torch.graph_stats())`,
+  deep: `import numpy as np
+import ryu_torch as torch
+import time
+
+# Train a three-layer network on a deterministic synthetic regression task.
+rng = np.random.default_rng(20261206)
+x = rng.normal(size=(256,32))
+t1 = rng.normal(size=(32,64))*.18
+t2 = rng.normal(size=(64,32))*.14
+t3 = rng.normal(size=(32,8))*.18
+y = np.maximum(np.maximum(x@t1,0)@t2,0)@t3
+X, Y = torch.tensor(x), torch.tensor(y)
+W = torch.tensor(rng.normal(size=(32,64))*.12, requires_grad=True)
+b = torch.tensor(np.zeros(64), requires_grad=True)
+V = torch.tensor(rng.normal(size=(64,32))*.12, requires_grad=True)
+c = torch.tensor(np.zeros(32), requires_grad=True)
+U = torch.tensor(rng.normal(size=(32,8))*.12, requires_grad=True)
+e = torch.tensor(np.zeros(8), requires_grad=True)
+start = time.perf_counter()
+with torch.graph_scope():
+    h1 = (X @ W + b).relu()
+    h2 = (h1 @ V + c).relu()
+    p = h2 @ U + e
+    d = p-Y
+    loss = (d*d).mean()
+    print("initial loss:", loss.item())
+    print("final loss:", loss.fit(80, .2))
+    print("prediction shape:", p.shape)
+print("trained parameters: 4456")
+print("training ms:", round((time.perf_counter()-start)*1000, 3))
+print("live graph:", torch.graph_stats())`,
   train_eager: `import ryu_torch as torch
 # A two-layer network learns XOR, entirely in your browser.
 X = torch.tensor([[0,0],[0,1],[1,0],[1,1]])

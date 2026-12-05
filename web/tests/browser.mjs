@@ -14,6 +14,14 @@ try {
   assert.match(ui,/loss: 14\.0/);
   assert.match(ui,/gradient: \[2\.0, 4\.0, 6\.0\]/);
   console.log("BROWSER_EDITOR_OK", await page.locator("#timing").textContent());
+  await page.locator("#example").selectOption("deep");
+  await page.locator("#run").click();
+  await page.waitForFunction(()=>["success","error"].includes(document.querySelector("#state").dataset.state),{},{timeout:90_000});
+  const deepUI=await page.locator("#output").textContent();
+  assert.equal(await page.locator("#state").getAttribute("data-state"),"success",deepUI);
+  assert.match(deepUI,/trained parameters: 4456/);
+  assert.match(deepUI,/final loss: 0\.110529/);
+  console.log("BROWSER_DEEP_DEMO_OK",await page.locator("#timing").textContent());
   // Disable the UI's independent warm worker before API-only tests.
   await page.goto("http://127.0.0.1:8765/?cold=1",{waitUntil:"load"});
   const warm = await page.evaluate(async()=>{
