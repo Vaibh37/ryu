@@ -1,7 +1,7 @@
 // Bound, synchronous binary bridge between the independent Python and Ryū
 // WebAssembly memories. No live Rust memory view escapes a bridge call.
 const ERRORS = [null, "invalid tensor handle", "unsupported tensor shape", "tensor budget exceeded",
-  "non-finite input or result", "tensor does not require gradients", "unsupported operation", "invalid input", "invalid graph scope", "optimizer requires reclaimed graph", "invalid or dirty compiled training tape"];
+  "non-finite input or result", "tensor does not require gradients", "unsupported operation", "invalid input", "invalid graph scope", "optimizer requires reclaimed graph", "invalid or dirty compiled training tape", "training transaction active"];
 const MAX_ELEMENTS = 262144;
 function withF64Buffer(value, n, writable, fn) {
   if (value instanceof Float64Array) {
@@ -79,10 +79,19 @@ export async function createEngine(bytes) {
     begin_scope: () => check(w.ryu_begin_scope()),
     end_scope: token => check(w.ryu_end_scope(token)),
     sgd_step: lr => check(w.ryu_sgd_step(lr)),
-    fit(id,steps,lr) {
+    fit(id,steps,lr,chunk=0) {
       if (!Number.isInteger(steps) || steps < 1 || steps > 10000 ||
-          !Number.isFinite(lr) || lr <= 0) throw new Error("Invalid fit arguments");
-      return check(w.ryu_fit(id,steps,lr));
+          !Number.isFinite(lr) || lr <= 0 || !Number.isInteger(chunk) || chunk < 0 || chunk > 64) throw new Error("Invalid fit arguments");
+      if (!chunk) return check(w.ryu_fit(id,steps,lr));
+      check(w.ryu_fit_begin(id,steps,lr));
+      try {
+        let remaining=steps;
+        while(remaining) remaining=check(w.ryu_fit_advance(chunk));
+        return check(w.ryu_fit_finish());
+      } catch(error) {
+        w.ryu_fit_abort();
+        throw error;
+      }
     },
     live_nodes: () => check(w.ryu_live_nodes()),
     live_values: () => check(w.ryu_live_values()),

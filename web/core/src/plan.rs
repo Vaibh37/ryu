@@ -8,7 +8,7 @@ const MAX_TRAIN_WORK: u64 = 500_000_000;
 fn parents(op: Op) -> [Option<usize>; 2] {
     match op {
         Op::Leaf => [None,None],
-        Op::Add(a,b)|Op::Sub(a,b)|Op::Mul(a,b)|Op::Matmul(a,b) => [Some(a),Some(b)],
+        Op::Add(a,b)|Op::Sub(a,b)|Op::Mul(a,b)|Op::Matmul(a,b)|Op::Mse(a,b)|Op::SigmoidMse(a,b) => [Some(a),Some(b)],
         Op::Sum(a)|Op::Mean(a)|Op::Relu(a)|Op::Sigmoid(a) => [Some(a),None],
     }
 }
@@ -47,6 +47,8 @@ fn evaluate(nodes:&mut [Node], id:usize,scratch:&mut MatrixScratch) -> Result<()
             let (lhs,rhs)=(&prev[a],&prev[b]);
             matmul_into(&lhs.data,&rhs.data,out,lhs.shape.d0,lhs.shape.d1,rhs.shape.d1,scratch);
         }
+        Op::Mse(a,b)=>out[0]=loss::forward::<false>(&prev[a],&prev[b])?,
+        Op::SigmoidMse(a,b)=>out[0]=loss::forward::<true>(&prev[a],&prev[b])?,
         Op::Sum(a)=>out[0]=prev[a].data.iter().sum(),
         Op::Mean(a)=>out[0]=prev[a].data.iter().sum::<f64>()/prev[a].data.len() as f64,
         Op::Relu(a)=>for (v,&x) in out.iter_mut().zip(&prev[a].data){*v=x.max(0.);},
@@ -123,6 +125,8 @@ impl Plan {
                     let lhs=&engine.nodes[a];let rhs=&engine.nodes[b];
                     cost=cost.checked_add((lhs.shape.d0 as u64)*(lhs.shape.d1 as u64)*(rhs.shape.d1 as u64)*4).ok_or(Error::Limit)?;
                 }
+                Op::Mse(a,_)=>cost+=engine.nodes[a].data.len() as u64*24,
+                Op::SigmoidMse(a,_)=>cost+=engine.nodes[a].data.len() as u64*64,
                 Op::Sum(a)|Op::Mean(a)=>cost+=engine.nodes[a].data.len() as u64*3,
                 _=>(),
             }
@@ -221,6 +225,8 @@ impl Plan {
                         }
                     }
                 }
+                Op::Mse(a,b)=>loss::backward::<false>(&self.nodes,prev,a,b,g[0],false)?,
+                Op::SigmoidMse(a,b)=>loss::backward::<true>(&self.nodes,prev,a,b,g[0],false)?,
                 Op::Matmul(a,b)=>{
                     let (lhs,rhs)=(&self.nodes[a],&self.nodes[b]);
                     let (k,n)=(lhs.shape.d1,rhs.shape.d1);
@@ -264,27 +270,55 @@ impl Plan {
         Ok(())
     }
 }
+pub(super) struct FitSession{plan:Plan,remaining:u32,lr:f64}
+impl FitSession{
+    fn advance(&mut self,steps:u32)->Result<u32,Error>{
+        let steps=steps.min(self.remaining);
+        for _ in 0..steps{
+            self.plan.backward()?;
+            self.plan.step(self.lr)?;
+            self.plan.forward()?;
+        }
+        self.remaining-=steps;
+        Ok(self.remaining)
+    }
+    fn commit(self,engine:&mut Engine)->f64{
+        let loss=self.plan.nodes[self.plan.root].data[0];
+        for (i,node) in self.plan.nodes.into_iter().enumerate(){
+            if self.plan.active[i]{engine.nodes[i].data=node.data;}
+        }
+        loss
+    }
+}
 impl Engine{
+    pub(super) fn fit_begin(&mut self,root:usize,steps:u32,lr:f64)->Result<(),Error>{
+        self.idle()?;
+        self.active_fit=Some(FitSession{plan:Plan::capture(self,root,steps,lr)?,remaining:steps,lr});
+        Ok(())
+    }
+    pub(super) fn fit_advance(&mut self,steps:u32)->Result<u32,Error>{
+        if !(1..=64).contains(&steps){return Err(Error::Input);}
+        let mut session=self.active_fit.take().ok_or(Error::Plan)?;
+        // Any arithmetic failure permanently discards this private transaction.
+        let remaining=session.advance(steps)?;
+        self.active_fit=Some(session);
+        Ok(remaining)
+    }
+    pub(super) fn fit_finish(&mut self)->Result<f64,Error>{
+        if self.active_fit.as_ref().ok_or(Error::Plan)?.remaining!=0{return Err(Error::Plan);}
+        Ok(self.active_fit.take().unwrap().commit(self))
+    }
     pub(super) fn fit(&mut self,root:usize,steps:u32,lr:f64)->Result<f64,Error>{
-        let mut plan=Plan::capture(self,root,steps,lr)?;
-        // All intermediate mutation happens only on the private copy.
+        self.idle()?;
+        let mut session=FitSession{plan:Plan::capture(self,root,steps,lr)?,remaining:steps,lr};
         #[cfg(feature="previous-gradients")]
         {
-            for _ in 0..steps{plan.forward()?;plan.backward()?;plan.step(lr)?;}
-            plan.forward()?;
+            for _ in 0..steps{session.plan.forward()?;session.plan.backward()?;session.plan.step(lr)?;}
+            session.plan.forward()?;
         }
         #[cfg(not(feature="previous-gradients"))]
-        {
-            // The captured graph already stores its first forward result. Each
-            // subsequent forward evaluates only parameter-dependent operations.
-            for _ in 0..steps{plan.backward()?;plan.step(lr)?;plan.forward()?;}
-        }
-        let loss=plan.nodes[root].data[0];
-        // All retained operations were recomputed for final parameters.
-        for (i,node) in plan.nodes.into_iter().enumerate(){
-            if plan.active[i]{self.nodes[i].data=node.data;}
-        }
-        Ok(loss)
+        session.advance(steps)?;
+        Ok(session.commit(self))
     }
 }
 
@@ -388,6 +422,45 @@ mod tests{
             assert_eq!(c.nodes[square].data,c.nodes[w].data.iter().map(|v|v*v).collect::<Vec<_>>());
             c.end_scope(scope).unwrap();
         }
+    }
+    #[test]
+    fn chunked_fit_has_exact_commit_and_private_progress(){
+        let build=||{
+            let mut e=Engine::default();let w=scalar(&mut e,3.,true);
+            let target=scalar(&mut e,0.5,false);
+            let scope=e.begin_scope().unwrap();let loss=e.binary(5,w,target).unwrap();
+            (e,w,scope,loss)
+        };
+        let(mut c,w,t,l)=build();let(mut e,x,_,r)=build();
+        c.fit_begin(l,19,0.1).unwrap();
+        assert_eq!(c.fit_advance(8),Ok(11));
+        assert_eq!(c.nodes[w].data,[3.]);assert_eq!(c.nodes[l].data,[6.25]);
+        assert_eq!(c.fit_finish(),Err(Error::Plan));
+        assert_eq!(c.fit_advance(0),Err(Error::Input));
+        assert_eq!(c.begin_scope(),Err(Error::Busy));
+        assert_eq!(c.end_scope(t),Err(Error::Busy));
+        assert_eq!(c.backward(l),Err(Error::Busy));
+        assert_eq!(c.sgd_step(0.1),Err(Error::Busy));
+        assert_eq!(c.binary(3,w,w),Err(Error::Busy));
+        assert_eq!(c.fit(l,1,0.1),Err(Error::Busy));
+        assert_eq!(c.fit_advance(64),Ok(0));
+        let loss=c.fit_finish().unwrap();
+        assert_eq!(loss,e.fit(r,19,0.1).unwrap());
+        assert_eq!(c.nodes[w].data,e.nodes[x].data);
+        assert_eq!(c.nodes[l].data,[loss]);
+        c.end_scope(t).unwrap();
+    }
+    #[test]
+    fn chunked_fit_abort_and_late_overflow_preserve_graph(){
+        let mut e=Engine::default();let w=scalar(&mut e,1.,true);
+        let t=e.begin_scope().unwrap();let l=e.binary(3,w,w).unwrap();
+        e.fit_begin(l,10,0.1).unwrap();assert_eq!(e.fit_advance(3),Ok(7));
+        e.active_fit=None;
+        assert_eq!(e.nodes[w].data,[1.]);assert_eq!(e.nodes[l].data,[1.]);
+        e.fit_begin(l,3,1e150).unwrap();assert_eq!(e.fit_advance(1),Ok(2));
+        assert_eq!(e.fit_advance(1),Err(Error::NonFinite));
+        assert!(e.active_fit.is_none());assert_eq!(e.nodes[w].data,[1.]);
+        assert_eq!(e.nodes[l].data,[1.]);e.end_scope(t).unwrap();
     }
     #[test]
     fn rejects_work_budget(){

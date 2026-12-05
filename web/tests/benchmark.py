@@ -10,6 +10,8 @@ if ENGINE == "ryu":
     import ryu_torch as torch
 array_io = CASE.endswith("_ndarray")
 CASE = CASE.removesuffix("_ndarray")
+fused = CASE.endswith("_fused")
+CASE = CASE.removesuffix("_fused")
 rng = np.random.default_rng(20261205)
 if CASE == "mse":
     X = rng.normal(size=8192); Y = rng.normal(size=8192)
@@ -43,8 +45,11 @@ for i in range(18):
         a = np.array(xx, dtype=np.float64); b = np.array(yy, dtype=np.float64)
     ready = time.perf_counter()
     if CASE == "mse":
-        d = a - b
-        result = (d*d).mean()
+        if ENGINE == "ryu" and fused:
+            result = torch.mse_loss(a,b)
+        else:
+            d = a - b
+            result = (d*d).mean()
     elif CASE in ("matmul","matmul_256"):
         result = a @ b
     elif CASE.startswith("matmul_backward"):
@@ -55,8 +60,11 @@ for i in range(18):
             g = np.ones((n,n), dtype=np.float64)/(n*n)
             ga,gb = g @ b.T, a.T @ g
     elif ENGINE == "ryu":
-        s = a.sigmoid(); d = s-b
-        loss = (d*d).mean()
+        if fused:
+            loss = torch.sigmoid_mse_loss(a,b)
+        else:
+            s = a.sigmoid(); d = s-b
+            loss = (d*d).mean()
         loss.backward()
     else:
         s = 1/(1+np.exp(-a)); d = s-b

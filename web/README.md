@@ -88,6 +88,8 @@ Python scalars/lists; kernel-only and full list-to-result timing are separate.
 The original three list-based workloads are retained; an additional three use
 contiguous ndarray inputs and independent scalar/ndarray results in both engines.
 A seventh case measures 128×128 matmul plus both input gradients; the eighth and ninth measure 256×256 forward and forward plus both gradients.
+Two additional ndarray cases compare the explicit and fused MSE and
+sigmoid/MSE gradient paths, using the same NumPy fixtures.
 Every output is checked against NumPy. Five new-context starts per engine
 measure time until ready (local static HTTP, not internet download speed).
 The CI run records raw samples, p50/p95 and machine/browser metadata. This
@@ -129,7 +131,7 @@ surviving computation tape. This is an educational optimizer, not torch.optim.
 Live nodes/values are measured via graph_stats(), not browser RSS. A demo
 trains XOR for 1,000 epochs with a fixed six-leaf persistent graph.
 Three independent training runs per model and engine compare eager Ryū,
-compiled Ryū and the same NumPy analytical-gradient algorithm, including
+compiled Ryū (explicit, fused, chunked and fused+chunked variants) and the same NumPy analytical-gradient algorithm, including
 all trained parameters and every prediction. XOR, 128×16 → 32-hidden → 4-output regression, and a deeper 256×32 → 64 → 32 → 8 regression network (4,456 trainable parameters, 2,048 predictions) are tested.
 
 The UI prepares at most one unused worker, skipping hidden tabs/low-memory
@@ -237,3 +239,31 @@ uses the same scratch lifetime; it isolates panel packing and loss fusion.
 It adds an odd rectangular matrix case and an 8,192-value regression graph
 replayed 500 times. Separate cold and prewarmed measurements compare the full
 and light profiles without hiding initialization.
+
+### Native fused losses and bounded chunked replay (experimental)
+
+For equal-shaped inputs, `torch.mse_loss(pred, target)` replaces subtraction,
+self-multiplication and mean with one native scalar loss node;
+`torch.sigmoid_mse_loss(logits, target)` also absorbs the sigmoid.
+These functions support gradients for either input, including aliased
+operands. They reject mismatched shapes instead of broadcasting; use the
+ordinary expression for broadcasting. Both the explicit and fused paths
+remain available and are timed separately, with matching float64 inputs.
+The fused sigmoid backward recomputes its activation to avoid retaining a
+separate full-size tensor; this is a memory/speed tradeoff.
+
+```python
+with torch.graph_scope():
+    prediction = X @ W + bias
+    loss = torch.mse_loss(prediction, Y)
+    final_loss = loss.fit(steps=200, lr=0.1, chunk_size=8)
+```
+
+`chunk_size=0` (default) keeps the existing monolithic WASM call. Sizes 1–64
+split execution into bounded epoch batches on a single private tape.
+The transaction rejects graph mutations while active, aborts on failure,
+and publishes final parameter and tensor values only after all batches
+finish. This is synchronous, does not yield to Python, and does not waive
+the overall work budget or worker timeout. The benchmark measures all
+four compiled configurations independently; a chunked speedup is not
+assumed and the default remains unchanged pending evidence.

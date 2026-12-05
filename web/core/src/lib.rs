@@ -2,6 +2,7 @@
 //! No OS access, dependencies, native PyTorch or production security boundary.
 use std::cell::RefCell;
 mod plan;
+mod loss;
 #[cfg(not(feature="previous-gradients"))]
 mod grad;
 #[cfg(all(target_arch="wasm32",target_feature="simd128",not(feature="legacy-matrix")))]
@@ -164,19 +165,21 @@ fn matmul_grad_a(b:&[f64],g:&[f64],da:&mut[f64],_m:usize,k:usize,n:usize,_scratc
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Error { Handle = 1, Shape = 2, Limit = 3, NonFinite = 4, NoGrad = 5, Opcode = 6, Input = 7, Scope = 8, Optimizer = 9, Plan = 10 }
+enum Error { Handle = 1, Shape = 2, Limit = 3, NonFinite = 4, NoGrad = 5, Opcode = 6, Input = 7, Scope = 8, Optimizer = 9, Plan = 10, Busy = 11 }
 #[derive(Clone, Copy, Debug)]
-enum Op { Leaf, Add(usize,usize), Sub(usize,usize), Mul(usize,usize), Matmul(usize,usize), Sum(usize), Mean(usize), Relu(usize), Sigmoid(usize) }
+enum Op { Leaf, Add(usize,usize), Sub(usize,usize), Mul(usize,usize), Matmul(usize,usize), Mse(usize,usize), SigmoidMse(usize,usize), Sum(usize), Mean(usize), Relu(usize), Sigmoid(usize) }
 #[derive(Clone)]
 struct Node { handle: u32, shape: Shape, data: Vec<f64>, requires_grad: bool, op: Op, grad: Option<Vec<f64>> }
 #[derive(Default)]
 struct Engine {
     nodes: Vec<Node>, values: usize, input: Vec<f64>,
     matrix_scratch:MatrixScratch,
+    active_fit:Option<plan::FitSession>,
     // Handles are monotonic across tape reclamation, never reused after scope exit.
     next_handle: u32, next_scope: u32, scopes: Vec<(u32,usize)>,
 }
 impl Engine {
+    fn idle(&self)->Result<(),Error>{if self.active_fit.is_some(){Err(Error::Busy)}else{Ok(())}}
     fn get(&self, id: usize) -> Result<&Node, Error> { self.nodes.get(id).ok_or(Error::Handle) }
     fn resolve(&self, handle: u32) -> Result<usize, Error> {
         let guess = handle.wrapping_sub(1) as usize;
@@ -185,6 +188,7 @@ impl Engine {
     }
     fn by_handle(&self, handle: u32) -> Result<&Node, Error> { self.get(self.resolve(handle)?) }
     fn append(&mut self, shape: Shape, data: Vec<f64>, requires_grad: bool, op: Op) -> Result<usize, Error> {
+        self.idle()?;
         self.reserve(shape.len())?;
         if data.len() != shape.len() { return Err(Error::Shape); }
         if !data.iter().all(|x| x.is_finite()) { return Err(Error::NonFinite); }
@@ -202,9 +206,17 @@ impl Engine {
     }
     fn leaf(&mut self, shape: Shape, data: Vec<f64>, req: bool) -> Result<usize, Error> { self.append(shape, data, req, Op::Leaf) }
     fn binary(&mut self, code: u32, a: usize, b: usize) -> Result<usize, Error> {
+        self.idle()?;
         let lhs = self.nodes.get(a).ok_or(Error::Handle)?;
         let rhs = self.nodes.get(b).ok_or(Error::Handle)?;
         let req = lhs.requires_grad || rhs.requires_grad;
+        if code == 5 || code == 6 {
+            if lhs.shape != rhs.shape {return Err(Error::Shape);}
+            self.reserve(1)?;
+            let (value,op)=if code==5{(loss::forward::<false>(lhs,rhs)?,Op::Mse(a,b))}
+                else{(loss::forward::<true>(lhs,rhs)?,Op::SigmoidMse(a,b))};
+            return self.append(Shape::scalar(),vec![value],req,op);
+        }
         if code == 4 {
             if lhs.shape.rank != 2 || rhs.shape.rank != 2 || lhs.shape.d1 != rhs.shape.d0 { return Err(Error::Shape); }
             let (m,k,n) = (lhs.shape.d0, lhs.shape.d1, rhs.shape.d1);
@@ -252,6 +264,7 @@ impl Engine {
         self.append(shape,data,req,op)
     }
     fn unary(&mut self, code: u32, a: usize) -> Result<usize, Error> {
+        self.idle()?;
         let x = self.get(a)?;
         let req = x.requires_grad;
         let shape = if code == 1 || code == 2 { Shape::scalar() } else { x.shape };
@@ -266,6 +279,7 @@ impl Engine {
         self.append(shape,data,req,op)
     }
     fn grad_tensor(&mut self, id: usize) -> Result<u32, Error> {
+        self.idle()?;
         let node = self.get(id)?;
         let Some(g) = &node.grad else { return Ok(0); };
         let shape = node.shape;
@@ -275,6 +289,7 @@ impl Engine {
         self.leaf(shape, data, false).map(|i| self.nodes[i].handle)
     }
     fn begin_scope(&mut self) -> Result<u32, Error> {
+        self.idle()?;
         if self.scopes.len() >= MAX_SCOPES { return Err(Error::Limit); }
         let token = self.next_scope.checked_add(1).filter(|&t| t <= i32::MAX as u32).ok_or(Error::Limit)?;
         self.next_scope = token;
@@ -282,6 +297,7 @@ impl Engine {
         Ok(token)
     }
     fn end_scope(&mut self, token: u32) -> Result<(), Error> {
+        self.idle()?;
         let &(expected, mark) = self.scopes.last().ok_or(Error::Scope)?;
         if token != expected { return Err(Error::Scope); }
         for node in &self.nodes[mark..] { self.values -= node.data.len(); }
@@ -291,6 +307,7 @@ impl Engine {
         Ok(())
     }
     fn sgd_step(&mut self, lr: f64) -> Result<u32, Error> {
+        self.idle()?;
         // Updating a leaf while a surviving op references its old value would
         // invalidate backward semantics. Require a fully reclaimed tape.
         if !self.scopes.is_empty() || self.nodes.iter().any(|n| !matches!(n.op, Op::Leaf)) {
@@ -315,6 +332,7 @@ impl Engine {
         Ok(updated)
     }
     fn backward(&mut self, root: usize) -> Result<(), Error> {
+        self.idle()?;
         let output = self.get(root)?;
         if output.shape.rank != 0 { return Err(Error::Shape); }
         if !output.requires_grad { return Err(Error::NoGrad); }
@@ -364,6 +382,8 @@ impl Engine {
                         }
                     }
                 }
+                Op::Mse(a,b)=>loss::backward::<false>(&self.nodes,&mut adjoints,a,b,g[0],true)?,
+                Op::SigmoidMse(a,b)=>loss::backward::<true>(&self.nodes,&mut adjoints,a,b,g[0],true)?,
                 Op::Matmul(a,b) => {
                     let lhs = &self.nodes[a]; let rhs = &self.nodes[b];
                     let (m,k,n) = (lhs.shape.d0,lhs.shape.d1,rhs.shape.d1);
@@ -435,6 +455,7 @@ fn result<T>(r: Result<T,Error>, fallback: T) -> T {
 #[no_mangle] pub extern "C" fn ryu_input(n: u32) -> usize {
     ENGINE.with(|e| {
         let mut e = e.borrow_mut();
+        if let Err(err)=e.idle(){return result(Err(err),0);}
         let n = n as usize;
         if n == 0 { return result(Err(Error::Input),0); }
         if let Err(err) = e.reserve(n) { return result(Err(err),0); }
@@ -445,6 +466,7 @@ fn result<T>(r: Result<T,Error>, fallback: T) -> T {
 #[no_mangle] pub extern "C" fn ryu_create(rank:u32,d0:u32,d1:u32,req:u32) -> u32 {
     ENGINE.with(|e| {
         let mut e=e.borrow_mut();
+        if let Err(err)=e.idle(){return result(Err(err),0);}
         let data=std::mem::take(&mut e.input);
         let r=Shape::new(rank,d0 as usize,d1 as usize).and_then(|s| e.leaf(s,data,req!=0)).map(|i| e.nodes[i].handle);
         result(r,0)
@@ -491,6 +513,18 @@ fn result<T>(r: Result<T,Error>, fallback: T) -> T {
         let r=e.resolve(root).and_then(|root|e.fit(root,steps,lr));
         result(r,f64::NAN)
     })
+}
+#[no_mangle] pub extern "C" fn ryu_fit_begin(root:u32,steps:u32,lr:f64)->u32{
+    ENGINE.with(|e|{let mut e=e.borrow_mut();let r=e.resolve(root).and_then(|root|e.fit_begin(root,steps,lr));result(r.map(|()|1),0)})
+}
+#[no_mangle] pub extern "C" fn ryu_fit_advance(steps:u32)->u32{
+    ENGINE.with(|e|result(e.borrow_mut().fit_advance(steps),0))
+}
+#[no_mangle] pub extern "C" fn ryu_fit_finish()->f64{
+    ENGINE.with(|e|result(e.borrow_mut().fit_finish(),f64::NAN))
+}
+#[no_mangle] pub extern "C" fn ryu_fit_abort()->u32{
+    ENGINE.with(|e|{e.borrow_mut().active_fit=None;result(Ok(1),0)})
 }
 #[no_mangle] pub extern "C" fn ryu_live_nodes() -> u32 { ENGINE.with(|e|result(Ok(e.borrow().nodes.len() as u32),0)) }
 #[no_mangle] pub extern "C" fn ryu_live_values() -> u32 { ENGINE.with(|e|result(Ok(e.borrow().values as u32),0)) }

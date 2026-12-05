@@ -110,8 +110,8 @@ class Tensor:
         other = other if isinstance(other, Tensor) else Tensor(other)
         handle = binary(code, self._handle, other._handle)
         a, b = self._shape, other._shape
-        dims = None
-        if a is not None and b is not None:
+        dims = () if code in (5, 6) else None
+        if dims is None and a is not None and b is not None:
             dims = (a[0], b[1]) if code == 4 else (b if len(b) > len(a) else a)
         return Tensor._from_handle(handle, dims)
 
@@ -132,23 +132,29 @@ class Tensor:
     def mean(self): return self._unary(2)
     def relu(self): return self._unary(3)
     def sigmoid(self): return self._unary(4)
+    def mse_loss(self, other): return self._binary(5, other)
+    def sigmoid_mse_loss(self, other): return self._binary(6, other)
 
     def backward(self):
         backward(self._handle)
 
-    def fit(self, steps, lr):
+    def fit(self, steps, lr, *, chunk_size=0):
         """Replay captured scalar loss graph in Rust; atomic full-batch SGD.
 
         Requires a single graph_scope, persistent parameters created outside,
         no pending gradients, and this loss as the last graph operation.
         Returns the loss after the final update. Maximum 10,000 steps, with
         an additional graph-work budget; the worker deadline still applies.
+        Optional chunk_size=1..64 splits WASM calls but commits only at the
+        end. It does not yield to Python or change the worker deadline.
         """
         if isinstance(steps, bool) or not isinstance(steps, int) or not 1 <= steps <= 10000:
             raise ValueError("steps must be an integer from 1 to 10000")
         if isinstance(lr, bool) or not isinstance(lr, (int, float)):
             raise TypeError("learning rate must be a real number")
-        return float(_fit(self._handle, steps, float(lr)))
+        if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or not 0 <= chunk_size <= 64:
+            raise ValueError("chunk_size must be an integer from 0 to 64")
+        return float(_fit(self._handle, steps, float(lr), chunk_size))
 
     def __repr__(self):
         return f"ryu_tensor({self.tolist()!r}, requires_grad={self.requires_grad})"
@@ -161,6 +167,12 @@ def tensor(data, requires_grad=False):
 def matmul(a, b): return a @ b
 def relu(a): return a.relu()
 def sigmoid(a): return a.sigmoid()
+def mse_loss(a, b):
+    """Fused mean squared error for identically shaped tensors."""
+    return a.mse_loss(b)
+def sigmoid_mse_loss(a, b):
+    """Fused sigmoid followed by mean squared error, identical shapes."""
+    return a.sigmoid_mse_loss(b)
 def sum(a): return a.sum()
 def mean(a): return a.mean()
 

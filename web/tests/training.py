@@ -75,7 +75,7 @@ def numpy_train():
     return [W,b,V,c],numpy_forward(W,b,V,c)[1],elapsed
 
 
-if ENGINE in ("ryu","compiled"):
+if ENGINE in ("ryu","compiled","chunked","fused","fused_chunked"):
     import ryu_torch as torch
     X_, Y_ = torch.tensor(X), torch.tensor(Y)
     tensors = [torch.tensor(p,requires_grad=True) for p in initial]
@@ -91,14 +91,16 @@ if ENGINE in ("ryu","compiled"):
         return o.sigmoid() if MODEL=="xor" else o
     def capture():
         p=tensor_forward()
+        if ENGINE in ("fused","fused_chunked"):
+            return torch.mse_loss(p,Y_)
         d=p-Y_
         return (d*d).mean()
     peak_nodes=peak_values=0
     start=time.perf_counter()
-    if ENGINE=="compiled":
+    if ENGINE!="ryu":
         with torch.graph_scope():
             loss=capture()
-            final_value=loss.fit(epochs,lr)
+            final_value=loss.fit(epochs,lr,chunk_size=8 if ENGINE in ("chunked","fused_chunked") else 0)
             assert loss.item()==final_value
             st=torch.graph_stats()
             peak_nodes,peak_values=st["nodes"],st["values"]
@@ -124,7 +126,7 @@ else:
     stats=None
 # Independently verify every parameter and prediction in each Ryū worker,
 # outside the timed section; only summary output crosses the worker boundary.
-if ENGINE in ("ryu","compiled"):
+if ENGINE in ("ryu","compiled","chunked","fused","fused_chunked"):
     ref_params,ref_predictions,_=numpy_train()
     assert np.allclose(predictions,ref_predictions,rtol=1e-9,atol=1e-10)
     for a,b in zip(parameters,ref_params):

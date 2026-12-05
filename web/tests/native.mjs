@@ -135,6 +135,51 @@ for (const [kind,wasm] of [["scalar",scalar],["simd128",simd]]) {
   assert.equal(rollback.item(rw),1);
   assert.equal(rollback.item(rl),1);
   rollback.end_scope(rt);
+  // Compare fused and explicit graphs (including both operand gradients).
+  for (const code of [5,6]) {
+    const fixture=async fused=>{
+      const f=await createEngine(wasm);
+      const a=f.create(1,5,1,true,Float64Array.from([-9,-1,0,.123,8]));
+      const b=f.create(1,5,1,true,Float64Array.from([.2,.3,.4,-.1,.7]));
+      let loss;
+      if (fused) loss=f.binary(code,a,b);
+      else {
+        const pred=code===6?f.unary(4,a):a;
+        const d=f.binary(2,pred,b);
+        loss=f.unary(2,f.binary(3,d,d));
+      }
+      f.backward(loss);
+      const get=id=>{const v=new Float64Array(5);f.copy_values(f.gradient(id),v);return [...v];};
+      return {loss:f.item(loss),a:get(a),b:get(b)};
+    };
+    assert.deepEqual(await fixture(true),await fixture(false));
+  }
+  // Exercise the transaction ABI directly: no intermediate updates visible,
+  // no mutation allowed, abort/unlock and later failure rollback.
+  const {instance:{exports:raw}}=await WebAssembly.instantiate(wasm,{});
+  const input=(v,req)=>{
+    const ptr=raw.ryu_input(1);new Float64Array(raw.memory.buffer,ptr,1)[0]=v;
+    return raw.ryu_create(0,1,1,req);
+  };
+  const p=input(1,1),scope=raw.ryu_begin_scope(),l=raw.ryu_binary(3,p,p);
+  const item=id=>new Float64Array(raw.memory.buffer,raw.ryu_data(id),1)[0];
+  assert.equal(raw.ryu_fit_begin(l,10,.1),1);
+  assert.equal(raw.ryu_fit_advance(3),7);
+  assert.equal(item(p),1);assert.equal(item(l),1);
+  assert.equal(raw.ryu_input(1),0);assert.equal(raw.ryu_last_error(),11);
+  assert.equal(raw.ryu_end_scope(scope),0);assert.equal(raw.ryu_last_error(),11);
+  assert(Number.isNaN(raw.ryu_fit_finish()));assert.equal(raw.ryu_last_error(),10);
+  assert.equal(raw.ryu_fit_abort(),1);
+  assert.equal(item(p),1);
+  assert.equal(raw.ryu_fit_begin(l,3,1e150),1);
+  assert.equal(raw.ryu_fit_advance(1),2);
+  assert.equal(raw.ryu_fit_advance(1),0);assert.equal(raw.ryu_last_error(),4);
+  assert.equal(item(p),1);assert.equal(item(l),1);
+  assert.equal(raw.ryu_fit_begin(l,10,.1),1);
+  assert.equal(raw.ryu_fit_advance(8),2);
+  assert.equal(raw.ryu_fit_advance(8),0);assert.equal(raw.ryu_last_error(),0);
+  assert(raw.ryu_fit_finish()<.02);
+  assert.equal(raw.ryu_end_scope(scope),1);
   const fresh = await createEngine(wasm); assert.throws(()=>fresh.item(x),/handle/);
   for (let i=0;i<256;i++) fresh.create(0,1,1,false,new Float64Array([1]));
   assert.throws(()=>fresh.create(0,1,1,false,new Float64Array([1])),/budget/);
