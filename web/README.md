@@ -1,0 +1,76 @@
+# Ryū Web — experimental browser execution lab
+
+This is **not** the native Docker/gVisor engine compiled to WASM, an official
+PyTorch port, a trusted grader or a deployment. It is an independent,
+browser-native research prototype sharing Ryū's bounded-execution philosophy.
+The native engine, security gates, TenseiCode production and WASI paths remain
+untouched. Preview runs consume the user's browser compute, not cloud CPUs.
+
+## What's implemented
+
+- A dependency-free Rust tensor graph compiled to WebAssembly, CPU f64
+  (not PyTorch's default float32).
+- Scalars, nonempty vectors and rectangular matrices; identical-shape
+  elementwise add/subtract/multiply or scalar broadcasting; 2-D matmul.
+- Sum/mean across all elements, ReLU, sigmoid, scalar backward;
+  repeated backward accumulates leaf gradients.
+- Python/NumPy through pinned Pyodide, with an explicit educational Python
+  module `ryu_torch`. Use `import ryu_torch as torch` in this lab; it is not
+  `import torch`. Unsupported ops, shapes and budgets fail visibly.
+- Fresh Web Worker and Wasm graph per run, execution timeout/cancel, output
+  limit and static local demo. No persistent cross-run Python interpreter.
+- Native Rust tests, direct WASM ABI tests, and real Chromium browser tests.
+
+## Build locally
+
+Prerequisites: Rust stable, Node 24+, Python 3, and Chromium (Playwright tests).
+From the repository root:
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo test --locked --manifest-path web/core/Cargo.toml
+cargo build --locked --release --target wasm32-unknown-unknown --manifest-path web/core/Cargo.toml
+cd web
+npm install --no-save --no-package-lock --ignore-scripts pyodide@314.0.8 playwright@1.58.2
+node scripts/stage-assets.mjs
+python3 scripts/serve.py
+```
+
+Open http://127.0.0.1:8765/. No application sign-in or payment credentials
+should be present on this origin. The build stages static Pyodide assets and
+hash-verifies the NumPy package and its dependencies using the versioned
+Pyodide lockfile. Normal runs require no third-party CDN requests.
+
+Example:
+
+```python
+import ryu_torch as torch
+x = torch.tensor([1, 2, 3], requires_grad=True)
+y = (x * x).sum()
+y.backward()
+print(y.item(), x.grad.tolist())  # 14.0 [2.0, 4.0, 6.0]
+```
+
+## What this does NOT claim
+
+No full PyTorch, GPU/WebGPU, arbitrary broadcasting, dtype/device support,
+axis reductions, optimizer API, general neural-network layer coverage or
+official hidden-fixture grading yet. The worker timeout is not a rigorous
+memory/time/capability sandbox for hostile Python: Pyodide includes JS access,
+and a worker on an origin can access same-origin resources. Keep this on a
+dedicated credential-free local test origin and use only trusted synthetic
+or self-authored demo code. Never persist local verdicts as official scores.
+No native runtime privilege or network access is granted by the Rust core,
+but that is not a security certification for the surrounding browser.
+
+Before public embedding: separate runner origin, restrictive iframe and
+worker CSP, no credentials, allowlisted message schema, anti-spoofing and
+resource-abuse testing, browser compatibility, dependency provenance and
+independent review. Keep official grading server-side. Benchmark comparable
+workloads against existing Pyodide/WASI before claiming speedups; cold bootstrap
+and Python bridge overhead must be separately measured.
+
+Next research gates: bulk data transfer and numerical parity with actual
+PyTorch; WebGPU prototype (feature-detected, honest CPU fallback); more
+autograd operators; and a TenseiCode public-fixture-only preview behind a
+separate opt-in until independent review.

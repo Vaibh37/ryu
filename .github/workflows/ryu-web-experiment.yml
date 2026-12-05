@@ -1,0 +1,48 @@
+name: Ryū Web experimental browser validation
+on:
+  push:
+    branches: [experiment/ryu-web]
+  pull_request:
+    paths: ["web/**", ".github/workflows/ryu-web-experiment.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: ryu-web-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  actual-browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Rust tensor graph native tests
+        run: cargo test --locked --manifest-path web/core/Cargo.toml
+      - name: Compile real WebAssembly (no OS or dependency imports)
+        run: cargo build --locked --release --target wasm32-unknown-unknown --manifest-path web/core/Cargo.toml
+      - name: Stage pinned Pyodide and verified NumPy packages
+        working-directory: web
+        run: |
+          npm install --no-save --no-package-lock --ignore-scripts pyodide@314.0.8 playwright@1.58.2
+          node scripts/stage-assets.mjs
+          npx playwright install --with-deps chromium
+      - name: Test WebAssembly ABI directly
+        run: node web/tests/native.mjs
+      - name: Actual Chromium Python, NumPy and Ryū graph
+        run: |
+          set -euo pipefail
+          python3 web/scripts/serve.py > /tmp/ryu-web-http.log 2>&1 &
+          server=$!
+          trap 'kill "$server" || true; cat /tmp/ryu-web-http.log' EXIT
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8765/ >/dev/null; then break; fi
+            sleep 1
+          done
+          node web/tests/browser.mjs

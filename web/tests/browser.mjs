@@ -1,0 +1,53 @@
+import assert from "node:assert/strict";
+import {chromium} from "playwright";
+const browser = await chromium.launch({headless:true});
+try {
+  const page = await browser.newPage();
+  page.on("console",m => {if (m.type()==="error") console.error("PAGE",m.text());});
+  page.on("pageerror",e => console.error("PAGEERROR",e));
+  await page.goto("http://127.0.0.1:8765/",{waitUntil:"load"});
+  await page.locator("#run").click();
+  await page.waitForFunction(()=>document.querySelector("#state").dataset.state === "success" ||
+    document.querySelector("#state").dataset.state === "error",{},{timeout:90_000});
+  const ui = await page.locator("#output").textContent();
+  assert.equal(await page.locator("#state").getAttribute("data-state"),"success",ui);
+  assert.match(ui,/loss: 14\.0/);
+  assert.match(ui,/gradient: \[2\.0, 4\.0, 6\.0\]/);
+  console.log("BROWSER_EDITOR_OK", await page.locator("#timing").textContent());
+  const execute = (code, opts={}) => page.evaluate(async ({code,opts})=>{
+    const {runCode}=await import("./runner.mjs");
+    return await runCode(code,opts).promise;
+  },{code,opts});
+  const ml = await execute(`import ryu_torch as torch
+import numpy as np
+x = torch.tensor([[1,2],[3,4]], requires_grad=True)
+w = torch.tensor([[2],[-1]], requires_grad=True)
+bias = torch.tensor(3, requires_grad=True)
+y = ((x @ w) + bias).mean()
+assert y.item() == 4
+y.backward()
+assert x.grad.tolist() == [[1,-0.5],[1,-0.5]]
+assert w.grad.tolist() == [[2],[3]]
+assert bias.grad.item() == 1
+assert np.array([1,2,3]).dot(np.array([1,2,3])) == 14
+v = torch.tensor([-2,0,2], requires_grad=True)
+r = v.relu().sum()
+r.backward()
+assert v.grad.tolist() == [0,0,1]
+s = torch.tensor(0, requires_grad=True)
+s.sigmoid().backward()
+assert s.grad.item() == .25
+print("NUMPY_AND_AUTOGRAD_OK")
+`);
+  assert.equal(ml.ok,true,JSON.stringify(ml)); assert.match(ml.output,/NUMPY_AND_AUTOGRAD_OK/);
+  console.log("BROWSER_ML_OK",JSON.stringify({startupMs:ml.initMs,executionMs:ml.runMs}));
+  const err=await execute("import ryu_torch as t\nt.tensor([[1],[2,3]])");
+  assert.equal(err.ok,false); assert.match(err.error,/Ragged/);
+  const isolated=await execute("assert 'x' not in globals()\nprint('fresh runtime')");
+  assert.equal(isolated.ok,true,JSON.stringify(isolated)); assert.match(isolated.output,/fresh runtime/);
+  const timed=await execute("while True: pass",{executionMs:100});
+  assert.equal(timed.ok,false);assert.match(timed.error,/timed out/);
+  const after=await execute("print(42)");
+  assert.equal(after.ok,true,JSON.stringify(after)); assert.match(after.output,/42/);
+  console.log("BROWSER_LIFECYCLE_OK: errors, fresh state, timeout and recovery");
+} finally {await browser.close();}
