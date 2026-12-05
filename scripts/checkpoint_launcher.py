@@ -495,6 +495,30 @@ class Launcher:
         return result
 
 
+def execute_job(launch, data, input_data, timeout_ms):
+    """Return the reply only after cleanup and release of the worker permit."""
+    if launch.fault.is_set():
+        return "unavailable", None
+    if not launch.jobs.acquire(blocking=False):
+        return "busy", None
+    try:
+        result = launch.execute(data, input_data, timeout_ms)
+        return "ok", result
+    except Exception as e:
+        # Keep the API error generic; operator diagnostics never include
+        # source code, user stdin or the service token.
+        launch.fault.set()
+        detail = getattr(e, "stderr", None)
+        print("CHECKPOINT_FAILURE", type(e).__name__, str(e)[:200],
+              (detail or b"").decode("utf-8", "replace")[:400], flush=True)
+        return "unavailable", None
+    finally:
+        # Rust can release its corresponding worker as soon as the reply
+        # arrives. Release our permit *before* writing the response: otherwise
+        # the next admitted job can race the finally block and get false Busy.
+        launch.jobs.release()
+
+
 def serve(args):
     state=trusted_path(args.state)
     if os.geteuid()!=0 or args.client_uid<=0 or args.client_gid<0 or not 1<=args.workers<=4:
@@ -536,26 +560,8 @@ def serve(args):
                 except Invalid:
                     send(conn,"invalid")
                     return
-                if launch.fault.is_set():
-                    send(conn,"unavailable")
-                    return
-                if not launch.jobs.acquire(blocking=False):
-                    send(conn,"busy")
-                    return
-                try:
-                    result=launch.execute(data,input_data,timeout_ms)
-                except Exception as e:
-                    # Keep the API error generic; operator diagnostics never
-                    # include source code, user stdin or the service token.
-                    launch.fault.set()
-                    detail=getattr(e,"stderr",None)
-                    print("CHECKPOINT_FAILURE",type(e).__name__,str(e)[:200],
-                          (detail or b"").decode("utf-8","replace")[:400],flush=True)
-                    send(conn,"unavailable")
-                else:
-                    send(conn,"ok",result)
-                finally:
-                    launch.jobs.release()
+                status, result = execute_job(launch, data, input_data, timeout_ms)
+                send(conn, status, result)
         except (OSError,TimeoutError):
             # Client disconnect does not interrupt launch.execute or clean.
             pass
