@@ -8,7 +8,7 @@ from itertools import chain
 from contextlib import contextmanager
 from _ryu_native import (create, binary, unary, shape, copy_values, item,
                          gradient, requires_grad, backward, begin_scope, end_scope,
-                         sgd_step as _sgd_step, live_nodes, live_values)
+                         sgd_step as _sgd_step, fit as _fit, live_nodes, live_values)
 
 MAX_ELEMENTS = 262_144
 
@@ -135,6 +135,20 @@ class Tensor:
 
     def backward(self):
         backward(self._handle)
+
+    def fit(self, steps, lr):
+        """Replay captured scalar loss graph in Rust; atomic full-batch SGD.
+
+        Requires a single graph_scope, persistent parameters created outside,
+        no pending gradients, and this loss as the last graph operation.
+        Returns the loss after the final update. Maximum 10,000 steps, with
+        an additional graph-work budget; the worker deadline still applies.
+        """
+        if isinstance(steps, bool) or not isinstance(steps, int) or not 1 <= steps <= 10000:
+            raise ValueError("steps must be an integer from 1 to 10000")
+        if isinstance(lr, bool) or not isinstance(lr, (int, float)):
+            raise TypeError("learning rate must be a real number")
+        return float(_fit(self._handle, steps, float(lr)))
 
     def __repr__(self):
         return f"ryu_tensor({self.tolist()!r}, requires_grad={self.requires_grad})"

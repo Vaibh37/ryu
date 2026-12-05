@@ -14,8 +14,9 @@ rng = np.random.default_rng(20261205)
 if CASE == "mse":
     X = rng.normal(size=8192); Y = rng.normal(size=8192)
     reference = np.mean((X - Y) ** 2)
-elif CASE in ("matmul", "matmul_backward"):
-    X = rng.normal(size=(128,128)); Y = rng.normal(size=(128,128))
+elif CASE in ("matmul", "matmul_backward", "matmul_256"):
+    n = 256 if CASE=="matmul_256" else 128
+    X = rng.normal(size=(n,n)); Y = rng.normal(size=(n,n))
     reference = X @ Y
     if CASE == "matmul_backward":
         G = np.ones((128,128), dtype=np.float64)/(128*128)
@@ -33,7 +34,7 @@ for i in range(18):
     if ENGINE == "ryu":
         # Only new backward case needs scopes because gradient snapshots
         # increase live data above the 1M-element budget over 18 samples.
-        if CASE == "matmul_backward":
+        if CASE in ("matmul_backward","matmul_256"):
             scope = torch.graph_scope()
             scope.__enter__()
         a = torch.tensor(xx, requires_grad=CASE in ("sigmoid_backward","matmul_backward"))
@@ -44,7 +45,7 @@ for i in range(18):
     if CASE == "mse":
         d = a - b
         result = (d*d).mean()
-    elif CASE == "matmul":
+    elif CASE in ("matmul","matmul_256"):
         result = a @ b
     elif CASE == "matmul_backward":
         loss = (a @ b).mean()
@@ -64,8 +65,10 @@ for i in range(18):
     computed = time.perf_counter()
     if CASE == "mse":
         value = result.item()
-    elif CASE == "matmul":
+    elif CASE in ("matmul","matmul_256"):
         value = (result.numpy() if ENGINE == "ryu" else result) if array_io else result.tolist()
+        if ENGINE=="ryu" and CASE=="matmul_256":
+            scope.__exit__(None,None,None)
     elif CASE == "matmul_backward":
         value = (loss.item(), a.grad.numpy(), b.grad.numpy()) if ENGINE == "ryu" else (loss.item(),ga,gb)
         if ENGINE == "ryu":

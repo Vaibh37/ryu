@@ -64,8 +64,27 @@ for (const [kind,wasm] of [["scalar",scalar],["simd128",simd]]) {
   const outer=training.begin_scope(), inner=training.begin_scope();
   assert.throws(()=>training.end_scope(outer),/scope/);
   training.end_scope(inner);training.end_scope(outer);
+  const compiled=await createEngine(wasm);
+  const cw=compiled.create(0,1,1,true,new Float64Array([3]));
+  const ct=compiled.begin_scope();
+  const cl=compiled.binary(3,cw,cw);
+  const final=compiled.fit(cl,1000,.1);
+  assert(final<1e-20);
+  assert.equal(compiled.item(cl),final);
+  assert.equal(compiled.gradient(cw),0);
+  assert.throws(()=>compiled.fit(cl,0,.1),/fit arguments/);
+  compiled.end_scope(ct);
+  assert.equal(compiled.live_nodes(),1);
+  const rollback=await createEngine(wasm);
+  const rw=rollback.create(0,1,1,true,new Float64Array([1]));
+  const rt=rollback.begin_scope();
+  const rl=rollback.binary(3,rw,rw);
+  assert.throws(()=>rollback.fit(rl,3,1e150),/non-finite/);
+  assert.equal(rollback.item(rw),1);
+  assert.equal(rollback.item(rl),1);
+  rollback.end_scope(rt);
   const fresh = await createEngine(wasm); assert.throws(()=>fresh.item(x),/handle/);
   for (let i=0;i<256;i++) fresh.create(0,1,1,false,new Float64Array([1]));
   assert.throws(()=>fresh.create(0,1,1,false,new Float64Array([1])),/budget/);
-  console.log("WASM_ABI_OK",kind,"binary transfer, forward, backward, snapshots, shape, scoped training 1000 steps, limits, fresh instance");
+  console.log("WASM_ABI_OK",kind,"binary transfer, forward, backward, snapshots, shape, scoped+compiled training 1000 steps, transactional rollback, limits, fresh instance");
 }

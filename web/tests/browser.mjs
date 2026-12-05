@@ -104,6 +104,37 @@ print("NUMPY_AND_AUTOGRAD_OK")
 `);
   assert.equal(ml.ok,true,JSON.stringify(ml)); assert.equal(ml.backend,"simd128"); assert.match(ml.output,/NUMPY_AND_AUTOGRAD_OK/);
   console.log("BROWSER_ML_OK",JSON.stringify({startupMs:ml.initMs,executionMs:ml.runMs,backend:ml.backend}));
+  const compiled=await execute(`import ryu_torch as torch
+import numpy as np
+# The same general graph can be replayed and evaluated after update.
+w=torch.tensor([1.,-2.,3.], requires_grad=True)
+x=torch.tensor([.3,.7,-1.1])
+target=torch.tensor([.5,1.2,-.1])
+with torch.graph_scope():
+    q=(w*x-target)
+    loss=(q*q).mean()
+    result=loss.fit(20,.1)
+    assert result==loss.item()
+    assert w.grad is None
+    assert result<1
+    loss.backward()
+    ref=2*(np.array(w.tolist())*np.array(x.tolist())-np.array(target.tolist()))*np.array(x.tolist())/3
+    assert np.allclose(w.grad.numpy(),ref,rtol=1e-10)
+torch.sgd_step(.1)
+# Entire call rolls back if a later epoch overflows.
+z=torch.tensor(1.,requires_grad=True)
+with torch.graph_scope():
+    loss=z*z
+    try: loss.fit(3,1e150)
+    except Exception as exc: assert "non-finite" in str(exc)
+    else: raise AssertionError("overflow fit accepted")
+    assert z.item()==1 and loss.item()==1 and z.grad is None
+    assert loss.fit(10,.1)<.02
+assert torch.graph_stats()["nodes"]==4
+print("COMPILED_TAPE_OK")`);
+  assert.equal(compiled.ok,true,JSON.stringify(compiled));
+  assert.match(compiled.output,/COMPILED_TAPE_OK/);
+  console.log("BROWSER_COMPILED_TAPE_OK",JSON.stringify({executionMs:compiled.runMs}));
   const err=await execute("import ryu_torch as t\nt.tensor([[1],[2,3]])");
   assert.equal(err.ok,false); assert.match(err.error,/Ragged/);
   const isolated=await execute("assert 'x' not in globals() and 'prewarm_marker' not in globals()\nprint('fresh runtime')");

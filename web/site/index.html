@@ -8,13 +8,13 @@
 </head>
 <body>
   <main>
-    <header><div class="eyebrow">RYŪ / WEB LAB <span>EXPERIMENTAL 0.2</span></div>
+    <header><div class="eyebrow">RYŪ / WEB LAB <span>EXPERIMENTAL 0.3</span></div>
       <h1>Run ML in your browser.</h1>
       <p>Python + NumPy · Rust / WebAssembly autograd. No server compute, no installation. Not a production judge.</p>
     </header>
     <div class="toolbar">
       <label for="example">Example</label>
-      <select id="example"><option value="grad">Tensor gradients</option><option value="matmul">Matrix regression</option><option value="train">Train XOR network</option><option value="numpy">NumPy</option><option value="python">Python</option></select>
+      <select id="example"><option value="grad">Tensor gradients</option><option value="matmul">Matrix regression</option><option value="train">Train XOR (compiled)</option><option value="train_eager">Train XOR (eager)</option><option value="numpy">NumPy</option><option value="python">Python</option></select>
       <button id="run">Run locally</button><button id="stop" disabled>Stop</button>
     </div>
     <div class="panels">

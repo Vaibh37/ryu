@@ -4,8 +4,10 @@ import {chromium} from "playwright";
 import os from "node:os";
 
 const listCases = ["mse", "matmul", "sigmoid_backward"];
-const cases = [...listCases, ...listCases.map(c=>c+"_ndarray"),"matmul_backward_ndarray"];
+const cases = [...listCases, ...listCases.map(c=>c+"_ndarray"),"matmul_backward_ndarray","matmul_256_ndarray"];
 const engines = ["numpy", "ryu"];
+const trainEngines = ["numpy","ryu","compiled"];
+const models=["xor","dense"];
 const origin = "http://127.0.0.1:8765";
 const program = await readFile(new URL("./benchmark.py",import.meta.url),"utf8");
 const trainingProgram = await readFile(new URL("./training.py",import.meta.url),"utf8");
@@ -15,7 +17,7 @@ const report = {environment:{browser:browser.version(), platform:os.platform(),
   methodology:{warmupPerWorker:3,samplesPerWorker:15,rounds:3,
     startupPerEngine:5, precision:"float64", baseline:"Pyodide/NumPy; analytical gradient, not NumPy autograd",
     timing:"local static HTTP, new Chromium context per cold startup; kernel excludes input/output marshaling; total includes matching list or ndarray input/output; validation excluded"},
-  startup:{numpy:[],ryu:[]}, prepared:[], training:{numpy:[],ryu:[]}, cases:Object.fromEntries(cases.map(c=>[c,{numpy:[],ryu:[]}]))};
+  startup:{numpy:[],ryu:[]}, prepared:[], training:Object.fromEntries(models.map(m=>[m,Object.fromEntries(trainEngines.map(e=>[e,[]]))])), cases:Object.fromEntries(cases.map(c=>[c,{numpy:[],ryu:[]}]))};
 const stats = xs => {
   assert(xs.length > 0 && xs.every(x=>Number.isFinite(x)&&x>=0));
   const s = [...xs].sort((a,b)=>a-b);
@@ -25,7 +27,7 @@ async function execute(page, engine, code) {
   return page.evaluate(async ({engine, code}) => {
     const start = performance.now();
     let readyMs;
-    if (engine === "ryu") {
+    if (engine !== "numpy") {
       const {runCode}=await import("./runner.mjs");
       const res = await runCode(code,{startupMs:90_000,executionMs:60_000,onReady:()=>{readyMs=performance.now()-start;}}).promise;
       return {...res,readyMs,wallMs:performance.now()-start};
@@ -102,31 +104,37 @@ try {
           console.log("BENCH_ROUND",c,engine,round+1,JSON.stringify({kernel:stats(data.samples.map(s=>s.kernel_ms)),total:stats(data.samples.map(s=>s.total_ms))}));
         }
       }
-      for(const engine of round%2 ? [...engines].reverse() : engines){
-        const res=await execute(page,engine,`ENGINE = ${JSON.stringify(engine)}
-${trainingProgram}`);
-        assert.equal(res.ok,true,JSON.stringify(res));
-        const line=res.output.split("\n").find(x=>x.startsWith("TRAIN_PAYLOAD "));
-        assert(line,res.output);
-        const data=JSON.parse(line.slice("TRAIN_PAYLOAD ".length));
-        assert.equal(data.epochs,1000);
-        assert(data.loss<.005);
-        report.training[engine].push(data);
-        console.log("BENCH_TRAIN",engine,round+1,JSON.stringify(data));
+      for(const model of models){
+        for(const engine of round%2 ? [...trainEngines].reverse() : trainEngines){
+          const res=await execute(page,engine,`ENGINE = ${JSON.stringify(engine)}\nMODEL = ${JSON.stringify(model)}\n${trainingProgram}`);
+          assert.equal(res.ok,true,JSON.stringify(res));
+          const line=res.output.split("\n").find(x=>x.startsWith("TRAIN_PAYLOAD "));
+          assert(line,res.output);
+          const data=JSON.parse(line.slice("TRAIN_PAYLOAD ".length));
+          assert.equal(data.epochs,model==="xor"?1000:200);
+          assert(data.loss<data.initial_loss);
+          assert(data.max_parameter_error<1e-8 && data.max_prediction_error<1e-8);
+          report.training[model][engine].push(data);
+          console.log("BENCH_TRAIN",model,engine,round+1,JSON.stringify(data));
+        }
       }
     }
-    const ref=report.training.numpy[0];
-    for(const result of [...report.training.numpy,...report.training.ryu]){
-      assert(Math.abs(result.loss-ref.loss)<1e-10);
-      assert(result.predictions.every((v,i)=>Math.abs(v-ref.predictions[i])<1e-9));
+    for(const model of models){
+      const ref=report.training[model].numpy[0];
+      for(const engine of trainEngines){
+        for(const result of report.training[model][engine]){
+          assert(Math.abs(result.loss-ref.loss)<1e-10);
+          assert(result.predictions.every((v,i)=>Math.abs(v-ref.predictions[i])<1e-9));
+        }
+      }
     }
   }finally{await ctx.close();}
   report.summary = {startup:Object.fromEntries(engines.map(e=>[e,stats(report.startup[e].map(x=>x.ready_ms))])),
     prepared:{ready_ms:stats(report.prepared.map(x=>x.ready_ms)),wall_ms:stats(report.prepared.map(x=>x.wall_ms)),init_ms:stats(report.prepared.map(x=>x.init_ms))},
-    training:Object.fromEntries(engines.map(e=>[e,{elapsed_ms:stats(report.training[e].map(x=>x.elapsed_ms)),loss:report.training[e][0].loss,graph:report.training[e][0].graph}])),
+    training:Object.fromEntries(models.map(m=>[m,Object.fromEntries(trainEngines.map(e=>[e,{elapsed_ms:stats(report.training[m][e].map(x=>x.elapsed_ms)),loss:report.training[m][e][0].loss,graph:report.training[m][e][0].graph,max_parameter_error:Math.max(...report.training[m][e].map(x=>x.max_parameter_error))}]))])),
     cases:Object.fromEntries(cases.map(c=>[c,Object.fromEntries(engines.map(e=>[e,Object.fromEntries(
       ["kernel_ms","total_ms","input_ms","output_ms"].map(k=>[k,stats(report.cases[c][e].map(x=>x[k]))]))]))]))};
   console.log("BENCHMARK_SUMMARY "+JSON.stringify(report.summary));
   await writeFile(new URL("../benchmark-results.json",import.meta.url),JSON.stringify(report,null,2)+"\n");
-  console.log("BENCHMARK_OK: validated all "+(cases.length*2*45)+" measured workload samples; 10 cold starts, 5 prewarmed clicks, 6000 training epochs");
+  console.log("BENCHMARK_OK: validated all "+(cases.length*2*45)+" measured workload samples; 10 cold starts, 5 prewarmed clicks, 10800 training epochs");
 }finally{await browser.close();}

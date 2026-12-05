@@ -3,6 +3,26 @@ const examples = {
   grad: 'import ryu_torch as torch\nx = torch.tensor([1, 2, 3], requires_grad=True)\nloss = (x * x).sum()\nloss.backward()\nprint("loss:", loss.item())\nprint("gradient:", x.grad.tolist())',
   matmul: 'import ryu_torch as torch\nX = torch.tensor([[1, 2], [3, 4]])\nw = torch.tensor([[0.5], [1]], requires_grad=True)\ny = torch.tensor([[3], [7]])\ndiff = X @ w - y\nloss = (diff * diff).mean()\nloss.backward()\nprint("MSE:", loss.item())\nprint("dw:", w.grad.tolist())',
   train: `import ryu_torch as torch
+import time
+X = torch.tensor([[0,0],[0,1],[1,0],[1,1]])
+Y = torch.tensor([[0],[1],[1],[0]])
+W = torch.tensor([[.3,-1.2,.7,.5],[-1.2,.5,.8,-.6]], requires_grad=True)
+b = torch.tensor([.1,-.4,.5,.6], requires_grad=True)
+V = torch.tensor([[.8],[-.7],[1.2],[-.8]], requires_grad=True)
+c = torch.tensor([.1], requires_grad=True)
+start = time.perf_counter()
+with torch.graph_scope():
+    h = (X @ W + b).sigmoid()
+    p = (h @ V + c).sigmoid()
+    d = p-Y
+    loss = (d*d).mean()
+    print("initial loss:", loss.item())
+    # One Rust/WASM call, 1000 full forward/backward/SGD steps.
+    print("final loss:", loss.fit(1000, 2.0))
+    print("predictions:", p.tolist())
+print("training ms:", round((time.perf_counter()-start)*1000, 3))
+print("live graph:", torch.graph_stats())`,
+  train_eager: `import ryu_torch as torch
 # A two-layer network learns XOR, entirely in your browser.
 X = torch.tensor([[0,0],[0,1],[1,0],[1,1]])
 Y = torch.tensor([[0],[1],[1],[0]])

@@ -87,7 +87,7 @@ measure 15 repetitions. Both paths take identical Python lists and return
 Python scalars/lists; kernel-only and full list-to-result timing are separate.
 The original three list-based workloads are retained; an additional three use
 contiguous ndarray inputs and independent scalar/ndarray results in both engines.
-A seventh case measures 128×128 matmul plus both input gradients.
+A seventh case measures 128×128 matmul plus both input gradients; an eighth measures 256×256 matmul.
 Every output is checked against NumPy. Five new-context starts per engine
 measure time until ready (local static HTTP, not internet download speed).
 The CI run records raw samples, p50/p95 and machine/browser metadata. This
@@ -128,11 +128,39 @@ persistent leaves with gradients and clears those gradients; it rejects a
 surviving computation tape. This is an educational optimizer, not torch.optim.
 Live nodes/values are measured via graph_stats(), not browser RSS. A demo
 trains XOR for 1,000 epochs with a fixed six-leaf persistent graph.
-Three independent training runs per engine compare outputs to the same
-NumPy analytical-gradient algorithm.
+Three independent training runs per model and engine compare eager Ryū,
+compiled Ryū and the same NumPy analytical-gradient algorithm, including
+all trained parameters and every prediction. Both XOR and a larger
+128×16 → 32-hidden → 4-output synthetic dense regression model are tested.
 
 The UI prepares at most one unused worker, skipping hidden tabs/low-memory
 devices; an unused worker expires after 30s. A claimed worker executes exactly
 once and is terminated. Cold initialization is still paid in advance; benchmark
 reports five separate prewarmed click-to-ready and click-to-result measurements.
 Use ?cold=1 for comparison with previous cold measurements.
+
+### Compiled training tape (0.3 experimental)
+
+Within a single graph scope, construct a scalar loss once and call:
+
+```python
+with torch.graph_scope():
+    pred = (X @ W + bias).relu()
+    d = pred - Y
+    loss = (d*d).mean()
+    final_loss = loss.fit(steps=200, lr=0.1)
+    print(final_loss, pred.tolist())
+```
+
+The captured Rust computation graph is replayed with allocated-once forward
+and gradient buffers. No per-epoch Python/JS calls or new graph nodes are
+needed. The working tape is private; all captured updates are committed only
+on success, including a final forward pass to keep retained graph nodes
+consistent with the updated parameters. Fit rejects pending gradients,
+nested scopes, unrelated operation nodes, temporary trainable leaves, and
+non-scalar or non-final loss nodes. Persistent parameters must be created
+before the scope. Maximum 10,000 steps and a checked 500M weighted graph-work
+budget per call; browser timeout still applies. This is explicit full-batch
+SGD on the supported graph subset, **not** torch.compile or native PyTorch.
+A four-row matrix microtile reuses each source row across output rows without
+changing output accumulation order.

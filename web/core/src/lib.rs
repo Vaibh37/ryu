@@ -1,6 +1,7 @@
 //! Bounded experimental f64 tensor graph for a browser-only teaching runtime.
 //! No OS access, dependencies, native PyTorch or production security boundary.
 use std::cell::RefCell;
+mod plan;
 
 const MAX_NODES: usize = 256;
 const MAX_ELEMENTS: usize = 262_144;
@@ -39,11 +40,36 @@ impl Shape {
     }
 }
 
+// Four-row microtile: reuse each B row for four output rows. The inner
+// contiguous operations can auto-vectorize on SIMD128; accumulation order
+// within each output element remains unchanged.
+fn matmul_into(a:&[f64],b:&[f64],out:&mut [f64],m:usize,k:usize,n:usize) {
+    out.fill(0.);
+    let tiled=(m/4)*4;
+    for (arows,crows) in a[..tiled*k].chunks_exact(4*k).zip(out[..tiled*n].chunks_exact_mut(4*n)){
+        let (c0,rest)=crows.split_at_mut(n);
+        let (c1,rest)=rest.split_at_mut(n);
+        let (c2,c3)=rest.split_at_mut(n);
+        for (j,brow) in b.chunks_exact(n).enumerate(){
+            let (x0,x1,x2,x3)=(arows[j],arows[k+j],arows[2*k+j],arows[3*k+j]);
+            for ((((v0,v1),v2),v3),&y) in c0.iter_mut().zip(&mut *c1).zip(&mut *c2).zip(&mut *c3).zip(brow) {
+                *v0+=x0*y;*v1+=x1*y;*v2+=x2*y;*v3+=x3*y;
+            }
+        }
+    }
+    for (arow,crow) in a[tiled*k..].chunks_exact(k).zip(out[tiled*n..].chunks_exact_mut(n)){
+        for (&x,brow) in arow.iter().zip(b.chunks_exact(n)){
+            for (v,&y) in crow.iter_mut().zip(brow){*v+=x*y;}
+        }
+    }
+}
+
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Error { Handle = 1, Shape = 2, Limit = 3, NonFinite = 4, NoGrad = 5, Opcode = 6, Input = 7, Scope = 8, Optimizer = 9 }
+enum Error { Handle = 1, Shape = 2, Limit = 3, NonFinite = 4, NoGrad = 5, Opcode = 6, Input = 7, Scope = 8, Optimizer = 9, Plan = 10 }
 #[derive(Clone, Copy, Debug)]
 enum Op { Leaf, Add(usize,usize), Sub(usize,usize), Mul(usize,usize), Matmul(usize,usize), Sum(usize), Mean(usize), Relu(usize), Sigmoid(usize) }
+#[derive(Clone)]
 struct Node { handle: u32, shape: Shape, data: Vec<f64>, requires_grad: bool, op: Op, grad: Option<Vec<f64>> }
 #[derive(Default)]
 struct Engine {
@@ -87,15 +113,7 @@ impl Engine {
             self.reserve(shape.len())?;
             if m.checked_mul(k).and_then(|x| x.checked_mul(n)).filter(|&x| x <= MAX_MATMUL).is_none() { return Err(Error::Limit); }
             let mut data = vec![0.; shape.len()];
-            // Contiguous rows + zip avoid repeated index/bounds work and allow
-            // LLVM to vectorize the independent output lanes on SIMD builds.
-            for (a_row, c_row) in lhs.data.chunks_exact(k).zip(data.chunks_exact_mut(n)) {
-                for (&x, b_row) in a_row.iter().zip(rhs.data.chunks_exact(n)) {
-                    for (out, &y) in c_row.iter_mut().zip(b_row) {
-                        *out += x * y;
-                    }
-                }
-            }
+            matmul_into(&lhs.data,&rhs.data,&mut data,m,k,n);
             return self.append(shape,data,req,Op::Matmul(a,b));
         }
         let shape = lhs.shape.broadcast(rhs.shape)?;
@@ -340,6 +358,13 @@ fn result<T>(r: Result<T,Error>, fallback: T) -> T {
 #[no_mangle] pub extern "C" fn ryu_begin_scope() -> u32 { ENGINE.with(|e|result(e.borrow_mut().begin_scope(),0)) }
 #[no_mangle] pub extern "C" fn ryu_end_scope(token:u32) -> u32 { ENGINE.with(|e|result(e.borrow_mut().end_scope(token).map(|()|1),0)) }
 #[no_mangle] pub extern "C" fn ryu_sgd_step(lr:f64) -> u32 { ENGINE.with(|e|result(e.borrow_mut().sgd_step(lr),0)) }
+#[no_mangle] pub extern "C" fn ryu_fit(root:u32,steps:u32,lr:f64) -> f64 {
+    ENGINE.with(|e| {
+        let mut e=e.borrow_mut();
+        let r=e.resolve(root).and_then(|root|e.fit(root,steps,lr));
+        result(r,f64::NAN)
+    })
+}
 #[no_mangle] pub extern "C" fn ryu_live_nodes() -> u32 { ENGINE.with(|e|result(Ok(e.borrow().nodes.len() as u32),0)) }
 #[no_mangle] pub extern "C" fn ryu_live_values() -> u32 { ENGINE.with(|e|result(Ok(e.borrow().values as u32),0)) }
 #[no_mangle] pub extern "C" fn ryu_requires_grad(a:u32) -> u32 { ENGINE.with(|e| result(e.borrow().by_handle(a).map(|n|u32::from(n.requires_grad)),0)) }
@@ -348,6 +373,21 @@ fn result<T>(r: Result<T,Error>, fallback: T) -> T {
 mod tests {
     use super::*;
     fn leaf(e:&mut Engine,rank:u32,d0:usize,d1:usize,data:&[f64],req:bool)->usize { e.leaf(Shape::new(rank,d0,d1).unwrap(),data.to_vec(),req).unwrap() }
+    #[test] fn tiled_matrix_matches_scalar_reference_on_odd_shapes() {
+        for m in [1,3,4,5,7,16] {
+            for k in [1,3,8] {
+                for n in [1,3,5,16] {
+                    let a:Vec<_>=(0..m*k).map(|i| ((i*17%23) as f64-11.)/7.).collect();
+                    let b:Vec<_>=(0..k*n).map(|i| ((i*11%19) as f64-9.)/5.).collect();
+                    let mut c=vec![0.;m*n];matmul_into(&a,&b,&mut c,m,k,n);
+                    for i in 0..m {for j in 0..n {
+                        let reference=(0..k).map(|p|a[i*k+p]*b[p*n+j]).sum::<f64>();
+                        assert_eq!(c[i*n+j],reference);
+                    }}
+                }
+            }
+        }
+    }
     #[test] fn shared_paths_and_accumulation() {
         let mut e=Engine::default(); let x=leaf(&mut e,1,3,1,&[1.,2.,3.],true);
         let y=e.binary(3,x,x).unwrap(); let z=e.unary(1,y).unwrap();
