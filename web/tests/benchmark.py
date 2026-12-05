@@ -8,6 +8,8 @@ import time
 import numpy as np
 if ENGINE == "ryu":
     import ryu_torch as torch
+array_io = CASE.endswith("_ndarray")
+CASE = CASE.removesuffix("_ndarray")
 rng = np.random.default_rng(20261205)
 if CASE == "mse":
     X = rng.normal(size=8192); Y = rng.normal(size=8192)
@@ -21,7 +23,7 @@ elif CASE == "sigmoid_backward":
     reference = (np.mean(D * D), 2 * D * S * (1-S) / X.size)
 else:
     raise ValueError(CASE)
-xx, yy = X.tolist(), Y.tolist()
+xx, yy = (X, Y) if array_io else (X.tolist(), Y.tolist())
 samples = []
 for i in range(18):
     start = time.perf_counter()
@@ -48,11 +50,12 @@ for i in range(18):
     if CASE == "mse":
         value = result.item()
     elif CASE == "matmul":
-        value = result.tolist()
+        value = (result.numpy() if ENGINE == "ryu" else result) if array_io else result.tolist()
     elif ENGINE == "ryu":
-        value = (loss.item(), a.grad.tolist())
+        g = a.grad
+        value = (loss.item(), g.numpy() if array_io else g.tolist())
     else:
-        value = (loss.item(), grad.tolist())
+        value = (loss.item(), grad if array_io else grad.tolist())
     ended = time.perf_counter()
 
     # Verification deliberately excluded from the timings.

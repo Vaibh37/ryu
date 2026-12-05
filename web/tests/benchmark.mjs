@@ -3,7 +3,8 @@ import {readFile,writeFile} from "node:fs/promises";
 import {chromium} from "playwright";
 import os from "node:os";
 
-const cases = ["mse", "matmul", "sigmoid_backward"];
+const listCases = ["mse", "matmul", "sigmoid_backward"];
+const cases = [...listCases, ...listCases.map(c=>c+"_ndarray")];
 const engines = ["numpy", "ryu"];
 const origin = "http://127.0.0.1:8765";
 const program = await readFile(new URL("./benchmark.py",import.meta.url),"utf8");
@@ -12,7 +13,7 @@ const report = {environment:{browser:browser.version(), platform:os.platform(),
   arch:os.arch(), cpu:os.cpus()[0]?.model, logicalCpus:os.cpus().length},
   methodology:{warmupPerWorker:3,samplesPerWorker:15,rounds:3,
     startupPerEngine:5, precision:"float64", baseline:"Pyodide/NumPy; analytical gradient, not NumPy autograd",
-    timing:"local static HTTP, new Chromium context per cold startup; kernel excludes list marshaling; total includes list input/output; validation excluded"},
+    timing:"local static HTTP, new Chromium context per cold startup; kernel excludes input/output marshaling; total includes matching list or ndarray input/output; validation excluded"},
   startup:{numpy:[],ryu:[]}, cases:Object.fromEntries(cases.map(c=>[c,{numpy:[],ryu:[]}]))};
 const stats = xs => {
   assert(xs.length > 0 && xs.every(x=>Number.isFinite(x)&&x>=0));
@@ -88,5 +89,5 @@ try {
       ["kernel_ms","total_ms","input_ms","output_ms"].map(k=>[k,stats(report.cases[c][e].map(x=>x[k]))]))]))]))};
   console.log("BENCHMARK_SUMMARY "+JSON.stringify(report.summary));
   await writeFile(new URL("../benchmark-results.json",import.meta.url),JSON.stringify(report,null,2)+"\n");
-  console.log("BENCHMARK_OK: validated all 270 measured workload samples; 10 cold starts");
+  console.log("BENCHMARK_OK: validated all "+(cases.length*2*45)+" measured workload samples; 10 cold starts");
 }finally{await browser.close();}

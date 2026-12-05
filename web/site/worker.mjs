@@ -26,12 +26,11 @@ self.onmessage = async ({data}) => {
     if (!data || typeof data.code !== "string" || data.code.length > MAX_CODE) {
       throw new Error("Invalid code or code size exceeds limit");
     }
-    const [core, facade] = await Promise.all([
-      selectWasm(name => fetchAsset(name, true)), fetchAsset("./ryu_torch.py")
+    const [core, facade, py] = await Promise.all([
+      selectWasm(name => fetchAsset(name, true)), fetchAsset("./ryu_torch.py"),
+      loadPyodide({indexURL: new URL("./vendor/pyodide/", import.meta.url).href})
     ]);
-    const native = await createEngine(core.bytes);
-    const py = await loadPyodide({indexURL: new URL("./vendor/pyodide/", import.meta.url).href});
-    await py.loadPackage("numpy");
+    const [native] = await Promise.all([createEngine(core.bytes), py.loadPackage("numpy")]);
     py.registerJsModule("_ryu_native", native);
     py.FS.writeFile("/ryu_torch.py", facade);
     py.runPython("import sys; sys.path.insert(0, '/')");

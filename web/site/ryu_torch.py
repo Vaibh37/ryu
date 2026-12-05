@@ -2,7 +2,8 @@
 This is not PyTorch. CPU f64 only; scalar/vector/matrix, no full broadcasting,
 in-place updates, dtype/device, indexing, nn.Module, optimizers or native wheels.
 """
-import numpy as np
+from array import array
+from itertools import chain
 from _ryu_native import create, binary, unary, shape, copy_values, item, gradient, requires_grad, backward
 
 MAX_ELEMENTS = 262_144
@@ -16,41 +17,35 @@ def _check_types(types):
 
 
 def _pack(data):
-    if isinstance(data, np.ndarray):
-        if data.ndim > 2 or not data.size or data.size > MAX_ELEMENTS:
-            raise ValueError("Tensor shape exceeds the budget")
-        if data.dtype.kind not in "iuf":
-            raise TypeError("Ryū tensors require real numbers")
-        dims = data.shape
-    elif isinstance(data, (list, tuple)):
+    if isinstance(data, (list, tuple)):
         if not data:
             raise ValueError("Empty tensors are not supported")
         if isinstance(data[0], (list, tuple)):
             cols = len(data[0])
             if not cols or len(data) * cols > MAX_ELEMENTS:
                 raise ValueError("Tensor shape exceeds the budget")
-            types = set()
-            for row in data:
-                if not isinstance(row, (list, tuple)) or len(row) != cols:
-                    raise ValueError("Ragged matrices are not supported")
-                types.update(map(type, row))
-            _check_types(types)
+            if not all(isinstance(row, (list, tuple)) and len(row) == cols for row in data):
+                raise ValueError("Ragged matrices are not supported")
             dims = (len(data), cols)
+            data = list(chain.from_iterable(data))
         else:
             if len(data) > MAX_ELEMENTS:
                 raise ValueError("Tensor shape exceeds the budget")
-            _check_types(set(map(type, data)))
             dims = (len(data),)
-    else:
+        _check_types(set(map(type, data)))
+        # Standard-library C buffer packing: no NumPy import for lists.
+        return dims, array("d", data)
+    if isinstance(data, (int, float)):
         _check_types({type(data)})
-        dims = ()
-    # Explicit little-endian/native f64 on wasm32. Core validates finite values
-    # for all inputs, including ndarray views. A contiguous float64 ndarray
-    # already in Pyodide memory does not need Python-side repacking.
-    flat = np.ascontiguousarray(data, dtype=np.float64).reshape(-1)
-    if flat.size != (dims[0] if dims else 1) * (dims[1] if len(dims) == 2 else 1):
-        raise ValueError("Unsupported tensor shape")
-    return dims, flat
+        return (), array("d", [data])
+
+    # NumPy ndarray input is an optional fast path, not a startup dependency.
+    import numpy as np
+    if not isinstance(data, np.ndarray) or data.dtype.kind not in "iuf":
+        raise TypeError("Ryū tensors require real numbers")
+    if data.ndim > 2 or not data.size or data.size > MAX_ELEMENTS:
+        raise ValueError("Tensor shape exceeds the budget")
+    return data.shape, np.ascontiguousarray(data, dtype=np.float64).reshape(-1)
 
 
 class Tensor:
@@ -63,10 +58,10 @@ class Tensor:
         self._shape = dims
 
     @classmethod
-    def _from_handle(cls, handle):
+    def _from_handle(cls, handle, dims=None):
         obj = object.__new__(cls)
         obj._handle = handle
-        obj._shape = None
+        obj._shape = dims
         return obj
 
     @property
@@ -82,26 +77,43 @@ class Tensor:
     @property
     def grad(self):
         handle = gradient(self._handle)
-        return Tensor._from_handle(handle) if handle else None
+        return Tensor._from_handle(handle, self.shape) if handle else None
 
     def numpy(self):
         """Return an independent float64 ndarray snapshot, never a mutable Rust view."""
+        import numpy as np
         out = np.empty(self.shape, dtype=np.float64)
         copy_values(self._handle, out.reshape(-1))
         return out
 
     def tolist(self):
-        return self.numpy().tolist()
+        dims = self.shape
+        size = (dims[0] if dims else 1) * (dims[1] if len(dims) == 2 else 1)
+        buf = array("d", [0.0]) * size
+        copy_values(self._handle, buf)
+        if not dims:
+            return buf[0]
+        flat = buf.tolist()
+        if len(dims) == 1:
+            return flat
+        rows, cols = dims
+        return [flat[i*cols:(i+1)*cols] for i in range(rows)]
 
     def item(self):
         return float(item(self._handle))
 
     def _binary(self, code, other):
         other = other if isinstance(other, Tensor) else Tensor(other)
-        return Tensor._from_handle(binary(code, self._handle, other._handle))
+        handle = binary(code, self._handle, other._handle)
+        a, b = self._shape, other._shape
+        dims = None
+        if a is not None and b is not None:
+            dims = (a[0], b[1]) if code == 4 else (b if not a else a)
+        return Tensor._from_handle(handle, dims)
 
     def _unary(self, code):
-        return Tensor._from_handle(unary(code, self._handle))
+        handle = unary(code, self._handle)
+        return Tensor._from_handle(handle, () if code in (1, 2) else self._shape)
 
     def __add__(self, other): return self._binary(1, other)
     def __radd__(self, other): return self + other

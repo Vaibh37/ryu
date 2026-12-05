@@ -84,6 +84,8 @@ NumPy uses the equivalent analytical derivative, not automatic differentiation.
 Three fresh workers per workload and engine each discard three warmups and
 measure 15 repetitions. Both paths take identical Python lists and return
 Python scalars/lists; kernel-only and full list-to-result timing are separate.
+The original three list-based workloads are retained; an additional three use
+contiguous ndarray inputs and independent scalar/ndarray results in both engines.
 Every output is checked against NumPy. Five new-context starts per engine
 measure time until ready (local static HTTP, not internet download speed).
 The CI run records raw samples, p50/p95 and machine/browser metadata. This
@@ -91,7 +93,7 @@ is not a benchmark against native PyTorch, native Ryū or a deployed WASI judge.
 
 ### Binary transfer and SIMD
 
-The Python facade packs numeric lists into contiguous native float64 buffers;
+The Python facade packs numeric lists into standard-library contiguous float64 buffers without importing NumPy;
 contiguous NumPy inputs can be passed without Python-side repacking.
 The JS bridge borrows Pyodide buffer views for a single synchronous bulk copy
 into or out of Ryū's separate WASM memory, checking dtype, size, contiguity,

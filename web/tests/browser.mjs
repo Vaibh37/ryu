@@ -18,6 +18,16 @@ try {
     const {runCode}=await import("./runner.mjs");
     return await runCode(code,opts).promise;
   },{code,opts});
+  const lightweight = await execute(`import sys
+import ryu_torch as torch
+assert "numpy" not in sys.modules
+assert torch.tensor([1,2,3]).tolist() == [1.,2.,3.]
+assert torch.tensor(5).item() == 5
+assert "numpy" not in sys.modules
+print("LIST_NO_NUMPY_IMPORT_OK")`);
+  assert.equal(lightweight.ok,true,JSON.stringify(lightweight));
+  assert.match(lightweight.output,/LIST_NO_NUMPY_IMPORT_OK/);
+  console.log("BROWSER_LIGHTWEIGHT_OK", JSON.stringify({executionMs:lightweight.runMs}));
   const ml = await execute(`import ryu_torch as torch
 import numpy as np
 x = torch.tensor([[1,2],[3,4]], requires_grad=True)
