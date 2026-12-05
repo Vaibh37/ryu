@@ -74,18 +74,26 @@ def f():
 `});
   assert.equal(forged.type,"error",JSON.stringify(forged));
   assert.match(forged.error,/Unexpected public worker message/);
+  const workerHeader=await page.request.get("http://127.0.0.1:8765/practice.worker.mjs");
+  assert.match(workerHeader.headers()["content-security-policy"],/worker-src 'none'/);
+  let nestedLoaded=0;
+  page.on("response",r=>{if(r.url().includes("ryu-child-probe=1"))nestedLoaded++;});
   const nested=await run({functionName:"f",examples:[{args:[],expected:1}],code:`
 def f():
     from js import Worker
     try:
-        w=Worker.new("./practice.worker.mjs")
+        w=Worker.new("./practice.worker.mjs?ryu-child-probe=1")
+        import time
+        start=time.monotonic()
+        while time.monotonic()-start < .5: pass
         w.terminate()
-        return 0
+        return 1
     except Exception:
         return 1
 `});
   assert.equal(nested.type,"result",JSON.stringify(nested));
   assert.equal(nested.results[0].passed,true,JSON.stringify(nested));
+  assert.equal(nestedLoaded,0,"CSP allowed nested worker script to load");
   console.log("PRACTICE_PRIVATE_CHANNEL_OK","public post rejected; nested workers denied");
   console.log("PRACTICE_PROTOCOL_OK", "bounded payload, forged result recomputed, external request blocked");
 }finally{await browser.close();}
