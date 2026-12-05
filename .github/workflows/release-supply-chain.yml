@@ -32,6 +32,7 @@ jobs:
           cargo audit --json --file "$GITHUB_WORKSPACE/Cargo.lock" >"$RUNNER_TEMP/release-audit/rustsec.json" || status=$?
           jq -e 'if (.vulnerabilities | type != "object") then error("RustSec audit unavailable") else {vulnerabilities: .vulnerabilities, warnings: .warnings} end' "$RUNNER_TEMP/release-audit/rustsec.json"
           test "$status" = 0
+          jq -e '(.warnings.yanked // []) | length == 0' "$RUNNER_TEMP/release-audit/rustsec.json"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -44,7 +45,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Verify pinned scanner and build the three fixture images
+      - name: Verify pinned scanner and build patched candidate images
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/trivy" "$RUNNER_TEMP/image-audit"
@@ -62,7 +63,15 @@ jobs:
           docker tag python:3.11-slim ryu-audit-python
           docker build --pull -t ryu-audit-numpy runtimes/numpy
           docker build --pull -t ryu-audit-ml runtimes/ml
-          docker image inspect python:3.11-slim ryu-audit-python ryu-audit-numpy ryu-audit-ml \
+          # The initial run's evidence is preserved separately. Build the
+          # patched candidates as additional images, never replace defaults.
+          for lane in python numpy ml; do
+            docker build --build-arg RYU_UPSTREAM_IMAGE="ryu-audit-$lane" -t "ryu-release-$lane" runtimes/release
+          done
+          docker run --rm --network none --read-only ryu-release-python python -I -B -c 'import ssl; assert sum(range(10)) == 45'
+          docker run --rm --network none --read-only ryu-release-numpy python -I -B -c 'import numpy as n; assert float(n.dot([1,2],[3,4])) == 11'
+          docker run --rm --network none --read-only ryu-release-ml python -I -B -c 'import torch; x=torch.tensor([1.,2.],requires_grad=True); (x*x).sum().backward(); assert x.grad.tolist() == [2.,4.]'
+          docker image inspect python:3.11-slim ryu-audit-python ryu-audit-numpy ryu-audit-ml ryu-release-python ryu-release-numpy ryu-release-ml \
             --format '{{json .}}' | jq -s 'map({Id,RepoTags,RepoDigests,Architecture,Os})' >"$RUNNER_TEMP/image-audit/images.json"
       - name: Record complete vulnerability evidence and SBOMs; block high and critical findings
         run: |
@@ -71,7 +80,7 @@ jobs:
           out="$RUNNER_TEMP/image-audit"
           violations=0
           for lane in python numpy ml; do
-            image="ryu-audit-$lane"
+            image="ryu-release-$lane"
             "$trivy" image --image-src docker --scanners vuln --format json --exit-code 0 \
               --timeout 10m --output "$out/$lane-vulnerabilities.json" "$image"
             jq -e 'if (.Results | type) != "array" then error("Missing scan results") else true end' "$out/$lane-vulnerabilities.json"
