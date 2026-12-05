@@ -144,7 +144,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 let config = multi_config()?;
                 config.memory_ceiling_mib()?;
                 let listener = tokio::net::TcpListener::bind(addr).await?;
-                let multi = MultiEngine::start(config).await?;
+                let torch_refill_limit =
+                    config_usize("RYU_TORCH_REFILL_LIMIT", config.torch_pool)?;
+                let multi =
+                    MultiEngine::start_with_torch_refill_limit(config, torch_refill_limit).await?;
                 tracing::info!(%addr, "Ryu multi-runtime listening");
                 let served = axum::serve(listener, api::multi_router(multi.clone(), token))
                     .with_graceful_shutdown(shutdown_signal())
@@ -218,5 +221,5 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 
 fn print_help() {
-    println!("Ryū v{}\n\n  ryu serve             Start the local execution API\n  ryu run <file.py>     Execute a Python file\n  ryu --version         Print version\n\nConfiguration: RYU_API_TOKEN (serve required), RYU_SANDBOX_RUNTIME, RYU_PROFILE, RYU_ML_PRELOAD, RYU_IMAGE, RYU_WORKERS, RYU_QUEUE, RYU_WARM_POOL, RYU_DOCKER_CONTROL, RYU_BIND, RUST_LOG\nMulti: RYU_MULTI_PYTHON_IMAGE, RYU_MULTI_ML_IMAGE, RYU_MULTI_NUMPY_IMAGE, RYU_MULTI_PYTHON_POOL, RYU_MULTI_NUMPY_POOL, RYU_MULTI_TORCH_POOL", env!("CARGO_PKG_VERSION"));
+    println!("Ryū v{}\n\n  ryu serve             Start the local execution API\n  ryu run <file.py>     Execute a Python file\n  ryu --version         Print version\n\nConfiguration: RYU_API_TOKEN (serve required), RYU_SANDBOX_RUNTIME, RYU_PROFILE, RYU_ML_PRELOAD, RYU_IMAGE, RYU_WORKERS, RYU_QUEUE, RYU_WARM_POOL, RYU_DOCKER_CONTROL, RYU_BIND, RUST_LOG\nMulti: RYU_MULTI_PYTHON_IMAGE, RYU_MULTI_ML_IMAGE, RYU_MULTI_NUMPY_IMAGE, RYU_MULTI_PYTHON_POOL, RYU_MULTI_NUMPY_POOL, RYU_MULTI_TORCH_POOL, RYU_TORCH_REFILL_LIMIT", env!("CARGO_PKG_VERSION"));
 }

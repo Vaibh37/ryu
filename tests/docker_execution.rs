@@ -368,3 +368,64 @@ async fn standby_capacity_is_independent_from_job_concurrency() {
     assert_eq!(e.stats().await["warm_ready"].as_u64(), Some(0));
     assert_eq!(e.stats().await["warm_preparing"].as_u64(), Some(0));
 }
+
+
+#[tokio::test]
+#[ignore = "requires Linux Docker"]
+async fn health_rechecks_and_rejects_missing_image() {
+    let e = engine(1, 0).await;
+    for _ in 0..3 {
+        e.check_runtime().await.unwrap();
+    }
+    let missing = Engine::new("ryu-test-missing-image:never-pull".into(), 1, 0).unwrap();
+    assert!(missing.check_runtime().await.is_err());
+}
+
+#[tokio::test]
+#[ignore = "requires Linux Docker"]
+async fn bounded_refill_preserves_warm_isolation_and_shutdown() {
+    use ryu_exec::model::ExecutionMode;
+    use std::collections::HashSet;
+    let e = engine(2, 2)
+        .await
+        .with_refill_limit(1)
+        .unwrap()
+        .with_warm_pool(3)
+        .await
+        .unwrap();
+    let initial = e.stats().await;
+    assert_eq!(initial["warm_ready"].as_u64(), Some(3));
+    assert_eq!(initial["warm_refill"]["limit"].as_u64(), Some(1));
+    assert_eq!(initial["warm_refill"]["completed"].as_u64(), Some(3));
+    let mut jobs = tokio::task::JoinSet::new();
+    for _ in 0..2 {
+        let e = e.clone();
+        jobs.spawn(async move {
+            let mut results = Vec::new();
+            for _ in 0..3 {
+                results.push(e.execute(warm_request(
+                    "import os; assert not os.path.exists('/tmp/ryu-refill'); open('/tmp/ryu-refill','w').close(); print(42)"
+                )).await?);
+            }
+            Ok::<_, EngineError>(results)
+        });
+    }
+    let mut all = Vec::new();
+    while let Some(result) = jobs.join_next().await {
+        all.extend(result.unwrap().unwrap());
+    }
+    e.shutdown().await.unwrap();
+    let final_stats = e.stats().await;
+    assert_eq!(final_stats["warm_ready"].as_u64(), Some(0));
+    assert_eq!(final_stats["warm_preparing"].as_u64(), Some(0));
+    assert_eq!(final_stats["warm_refill"]["active"].as_u64(), Some(0));
+    assert_eq!(final_stats["warm_refill"]["failed"].as_u64(), Some(0));
+    assert_eq!(all.len(), 6);
+    let mut ids = HashSet::new();
+    for result in all {
+        assert_eq!(result.verdict, Verdict::Success);
+        assert_eq!(result.execution_mode, ExecutionMode::Warm);
+        assert_eq!(result.stdout.trim(), "42");
+        assert!(ids.insert(result.id));
+    }
+}

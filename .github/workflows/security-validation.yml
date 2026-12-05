@@ -1,0 +1,81 @@
+name: Restricted staging security validation
+on:
+  push:
+    branches: [security/restricted-beta-hardening, perf/checkpoint-prototype]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gvisor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release
+        run: cargo build --locked --release
+      - name: Install pinned gVisor and build trusted fixture images
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          url="https://storage.googleapis.com/gvisor/releases/release/20261123.2/$(uname -m)"
+          curl --fail --location --retry 3 --silent --show-error "$url/gvisor.tar.zstd" -o gvisor.tar.zstd
+          curl --fail --location --retry 3 --silent --show-error "$url/gvisor.tar.zstd.sha512" -o gvisor.tar.zstd.sha512
+          sha512sum -c gvisor.tar.zstd.sha512
+          sudo tar --zstd -xf gvisor.tar.zstd -C /usr/local/bin
+          sudo /usr/local/bin/runsc install
+          sudo systemctl restart docker
+          docker pull python:3.11-slim
+          docker run --rm --runtime=runsc --network none python:3.11-slim python -c 'print(42)'
+          docker build -t ryu-security-ml "$GITHUB_WORKSPACE/runtimes/ml"
+      - name: Test gVisor isolation, exclusive startup and real crash recovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          export RYU_SANDBOX_RUNTIME=runsc RYU_DOCKER_CONTROL=api
+          export RYU_MULTI_PYTHON_IMAGE="$(docker image inspect --format '{{.Id}}' python:3.11-slim)"
+          export RYU_MULTI_ML_IMAGE="$(docker image inspect --format '{{.Id}}' ryu-security-ml)"
+          export RYU_MULTI_NUMPY_IMAGE="$RYU_MULTI_ML_IMAGE"
+          export RYU_IMAGE="$RYU_MULTI_PYTHON_IMAGE"
+          export RYU_API_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+          echo "::add-mask::$RYU_API_TOKEN"
+          export RYU_BIND=127.0.0.1:8090 RYU_PROFILE=multi RYU_WORKERS=2 RYU_QUEUE=16
+          export RYU_MULTI_PYTHON_POOL=2 RYU_MULTI_NUMPY_POOL=2 RYU_MULTI_TORCH_POOL=2
+          cargo test --locked --test docker_execution -- --ignored --test-threads=1
+          cargo test --locked --test multi_runtime -- --ignored --test-threads=1
+          python3 scripts/test_startup_guard.py
+          python3 scripts/test_crash_recovery.py
+          target/release/ryu serve >"$RUNNER_TEMP/ryu-security.log" 2>&1 &
+          pid=$!
+          stop() {
+            if kill -0 "$pid" 2>/dev/null; then kill -TERM "$pid"; fi
+            wait "$pid"
+          }
+          trap 'stop || true' EXIT
+          ready=0
+          for _ in $(seq 1 120); do
+            kill -0 "$pid" 2>/dev/null || exit 1
+            if PYTHONPATH=scripts python3 -c 'from http_client import request_json; assert request_json("http://127.0.0.1:8090/health",timeout=10)["status"]=="ok"' >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+          test "$ready" = 1
+          # Let the shared health budget refill after the readiness probe.
+          sleep 1
+          python3 scripts/security_smoke.py --expect-runtime runsc
+          stop
+          trap - EXIT
+      - name: Verify no managed execution containers remain
+        if: always()
+        run: |
+          docker ps -a --filter label=ryu.managed=true
+          test -z "$(docker ps -aq --filter label=ryu.managed=true)"
