@@ -1,0 +1,27 @@
+[package]
+name = "ryu-web-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Benchmark control: the previous row-streamed matrix kernels.
+legacy-matrix = []
+# Control: last validated register-blocked build with old adjoints and replay.
+previous-gradients = []
+# Same-run control: register-blocked SIMD without packed panels.
+previous-packing = []
+# Same-run control: unfused square/reduction backward seed.
+previous-fusion = []
+# Same-run control: retain ordinary difference/square forward intermediates.
+previous-mse = []
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
