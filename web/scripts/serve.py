@@ -9,11 +9,12 @@ class Handler(SimpleHTTPRequestHandler):
 
     def end_headers(self):
         self.send_header("Content-Security-Policy",
-                         "default-src 'none'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval'; "
+                         "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; "
                          "worker-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self'; "
                          "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
         super().end_headers()
 
 if __name__ == "__main__":

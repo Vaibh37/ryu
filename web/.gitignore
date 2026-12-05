@@ -7,3 +7,5 @@ __pycache__/
 
 benchmark-results.json
 site/bench-baseline-worker.mjs
+
+/torch-reference.json

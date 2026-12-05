@@ -43,6 +43,11 @@ jobs:
         run: node web/tests/native.mjs
       - name: A/B unpacked versus packed kernels and fused replay
         run: node web/tests/matrix-control.mjs
+      - name: Independent CPU PyTorch reference
+        run: |
+          python3 -m venv /tmp/ryu-torch-ref
+          /tmp/ryu-torch-ref/bin/python -m pip install --disable-pip-version-check torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+          /tmp/ryu-torch-ref/bin/python web/tests/torch_reference.py
       - name: Actual Chromium Python, NumPy and Ryū graph
         run: |
           set -euo pipefail
@@ -54,6 +59,7 @@ jobs:
             sleep 1
           done
           node web/tests/browser.mjs
+          node web/tests/practice.mjs
       - name: Benchmark NumPy versus Ryū in Chromium
         run: |
           set -euo pipefail

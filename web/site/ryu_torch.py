@@ -1,14 +1,18 @@
 """EXPERIMENTAL PyTorch-style educational subset backed by Ryū Rust/WASM.
 This is not PyTorch. CPU f64 only; scalar/vector/matrix, no full broadcasting,
-dtype/device, indexing, nn.Module, torch.optim or native wheels.
-Scoped educational SGD is provided; general in-place updates are not.
+dtype/device, indexing, full torch.optim or native wheels.
+Scoped educational layers and SGD are provided; general in-place updates are not.
 """
 from array import array
 from itertools import chain
 from contextlib import contextmanager
+from types import SimpleNamespace
+import math
+import random
 from _ryu_native import (create, binary, unary, shape, copy_values, item,
                          gradient, requires_grad, backward, begin_scope, end_scope,
-                         sgd_step as _sgd_step, fit as _fit, live_nodes, live_values)
+                         sgd_step as _sgd_step, fit as _fit, live_nodes, live_values,
+                         selected_step as _selected_step, selected_zero as _selected_zero)
 
 MAX_ELEMENTS = 262_144
 
@@ -117,7 +121,10 @@ class Tensor:
 
     def _unary(self, code):
         handle = unary(code, self._handle)
-        return Tensor._from_handle(handle, () if code in (1, 2) else self._shape)
+        dims = () if code in (1, 2) else self._shape
+        if code == 5 and dims is not None:
+            dims = (dims[1],dims[0])
+        return Tensor._from_handle(handle, dims)
 
     def __add__(self, other): return self._binary(1, other)
     def __radd__(self, other): return self + other
@@ -126,12 +133,23 @@ class Tensor:
     def __mul__(self, other): return self._binary(3, other)
     def __rmul__(self, other): return self * other
     def __neg__(self): return self * -1
+    def __pow__(self, exponent):
+        if isinstance(exponent, bool) or exponent != 2:
+            raise NotImplementedError("Ryū supports the square exponent only")
+        return self * self
+    @property
+    def T(self): return self._unary(5)
+    @property
+    def ndim(self): return len(self.shape)
+    def numel(self): return math.prod(self.shape)
+    def size(self, dim=None): return self.shape if dim is None else self.shape[dim]
     def __matmul__(self, other): return self._binary(4, other)
     def matmul(self, other): return self @ other
     def sum(self): return self._unary(1)
     def mean(self): return self._unary(2)
     def relu(self): return self._unary(3)
     def sigmoid(self): return self._unary(4)
+    def tanh(self): return self._unary(6)
     def mse_loss(self, other): return self._binary(5, other)
     def sigmoid_mse_loss(self, other): return self._binary(6, other)
 
@@ -171,6 +189,7 @@ def tensor(data, requires_grad=False):
 def matmul(a, b): return a @ b
 def relu(a): return a.relu()
 def sigmoid(a): return a.sigmoid()
+def tanh(a): return a.tanh()
 def mse_loss(a, b):
     """Fused mean squared error for identically shaped tensors."""
     return a.mse_loss(b)
@@ -200,3 +219,131 @@ def sgd_step(lr):
 def graph_stats():
     """Live tensor and value counts (not total browser memory)."""
     return {"nodes": live_nodes(), "values": live_values()}
+
+
+# Educational PyTorch-style surface. Explicit scope reclamation is mandatory:
+# no leaking graph nodes between training iterations and no silent fallback.
+_rng = random.Random()
+
+def manual_seed(seed):
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise TypeError("seed must be an integer")
+    _rng.seed(seed)
+
+def _dimensions(dims):
+    if not 0 <= len(dims) <= 2 or any(type(d) is not int or d <= 0 for d in dims):
+        raise ValueError("Expected nonempty rank-0, rank-1 or rank-2 shape")
+    if math.prod(dims) > MAX_ELEMENTS:
+        raise ValueError("Tensor shape exceeds the budget")
+    return dims
+
+def _filled(dims, fn, requires_grad):
+    dims = _dimensions(dims)
+    if len(dims) == 0:
+        data = fn()
+    elif len(dims) == 1:
+        data = [fn() for _ in range(dims[0])]
+    else:
+        data = [[fn() for _ in range(dims[1])] for _ in range(dims[0])]
+    return Tensor(data, requires_grad)
+
+def zeros(*dims, requires_grad=False): return _filled(dims, lambda: 0., requires_grad)
+def ones(*dims, requires_grad=False): return _filled(dims, lambda: 1., requires_grad)
+def randn(*dims, requires_grad=False): return _filled(dims, lambda: _rng.gauss(0.,1.), requires_grad)
+
+class Parameter(Tensor):
+    def __init__(self, data, requires_grad=True):
+        super().__init__(data.tolist() if isinstance(data, Tensor) else data, requires_grad)
+
+class Module:
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
+    def forward(self, *args, **kwargs):
+        raise NotImplementedError
+
+    def parameters(self):
+        seen = set()
+        def visit(obj):
+            if id(obj) in seen:
+                return
+            seen.add(id(obj))
+            if isinstance(obj, Parameter):
+                yield obj
+            elif isinstance(obj, Module):
+                for value in vars(obj).values():
+                    yield from visit(value)
+            elif isinstance(obj, (tuple,list)):
+                for value in obj:
+                    yield from visit(value)
+            elif isinstance(obj, dict):
+                for value in obj.values():
+                    yield from visit(value)
+        yield from visit(self)
+
+class Linear(Module):
+    """Rank-2 minibatch linear layer with PyTorch's [out, in] weight layout."""
+    def __init__(self, in_features, out_features, bias=True):
+        _dimensions((out_features,in_features))
+        if type(bias) is not bool:
+            raise TypeError("bias must be boolean")
+        self.in_features, self.out_features = in_features,out_features
+        bound = 1./math.sqrt(in_features)
+        self.weight = Parameter([[_rng.uniform(-bound,bound) for _ in range(in_features)]
+                                 for _ in range(out_features)])
+        self.bias = Parameter([_rng.uniform(-bound,bound) for _ in range(out_features)]) if bias else None
+
+    def forward(self, x):
+        if not isinstance(x, Tensor) or x.ndim != 2 or x.shape[1] != self.in_features:
+            raise ValueError("Linear expects a rank-2 minibatch with matching features")
+        y = x @ self.weight.T
+        return y + self.bias if self.bias is not None else y
+
+class ReLU(Module):
+    def forward(self, x): return x.relu()
+
+class Sigmoid(Module):
+    def forward(self, x): return x.sigmoid()
+
+class Tanh(Module):
+    def forward(self, x): return x.tanh()
+
+class Sequential(Module):
+    def __init__(self, *layers):
+        if not all(isinstance(layer, Module) for layer in layers):
+            raise TypeError("Sequential expects Module instances")
+        self.layers = layers
+    def forward(self, x):
+        for layer in self.layers:
+            x = layer(x)
+        return x
+
+class MSELoss(Module):
+    def __init__(self, reduction="mean"):
+        if reduction != "mean":
+            raise NotImplementedError("Only mean reduction is supported")
+    def forward(self, prediction, target): return mse_loss(prediction,target)
+
+class SGD:
+    """Parameter-scoped SGD, no momentum/weight decay. Step outside graph_scope."""
+    def __init__(self, parameters, lr=0.01):
+        self._params = tuple(parameters)
+        if not 1 <= len(self._params) <= 256 or not all(isinstance(p,Tensor) and p.requires_grad for p in self._params):
+            raise ValueError("Expected 1..256 trainable tensors")
+        if len({p._handle for p in self._params}) != len(self._params):
+            raise ValueError("Duplicate parameters")
+        if isinstance(lr,bool) or not isinstance(lr,(int,float)) or not math.isfinite(lr) or lr <= 0:
+            raise ValueError("Learning rate must be finite and positive")
+        self.lr = float(lr)
+        self._handles = array("d", (p._handle for p in self._params))
+    def zero_grad(self, set_to_none=True):
+        if set_to_none is not True:
+            raise NotImplementedError("Only set_to_none=True is supported")
+        _selected_zero(self._handles,len(self._handles))
+    def step(self):
+        _selected_step(self._handles,len(self._handles),self.lr)
+
+nn = SimpleNamespace(Module=Module, Parameter=Parameter, Linear=Linear, ReLU=ReLU,
+                     Sigmoid=Sigmoid, Tanh=Tanh, Sequential=Sequential, MSELoss=MSELoss,
+                     functional=SimpleNamespace(relu=relu,sigmoid=sigmoid,tanh=tanh,mse_loss=mse_loss))
+optim = SimpleNamespace(SGD=SGD)

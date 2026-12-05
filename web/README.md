@@ -283,3 +283,54 @@ adjoints; both retained tensors are recomputed before atomic commit. Generic
 broadcasting and other expressions retain their original path. The
 `previous-mse` build isolates the transparent rewrite in a same-run A/B
 control, independently from matrix packing and square-seed fusion.
+
+
+## 0.7 educational compatibility and public browser practice
+
+The learning runtime now supports rank-2 transpose, Tanh, square expressions,
+tensor factories, a limited `nn.Module` parameter traversal, `nn.Linear`,
+`nn.Sequential`, `nn.ReLU/Sigmoid/Tanh`, `nn.MSELoss` and parameter-scoped
+`optim.SGD`. This is still explicitly `ryu_torch`, CPU float64, not the
+upstream PyTorch package. No Adam, momentum, GPU, general dtype/device,
+axis reductions, arbitrary tensor ranks, or implicit autograd tape reclamation
+yet. Random seeding does not match upstream PyTorch. Linear handles rank-2
+minibatches and uses the same [out, in] weight layout.
+
+```python
+import ryu_torch as torch
+from ryu_torch import nn
+
+torch.manual_seed(37)
+x = torch.tensor([[0.,0.], [0.,1.], [1.,0.], [1.,1.]])
+y = torch.tensor([[0.], [1.], [1.], [0.]])
+model = nn.Sequential(nn.Linear(2,4), nn.Tanh(), nn.Linear(4,1), nn.Sigmoid())
+optimizer = torch.optim.SGD(model.parameters(), lr=.5)
+for _ in range(100):
+    optimizer.zero_grad()
+    with torch.graph_scope():
+        loss = nn.MSELoss()(model(x), y)
+        loss.backward()
+    optimizer.step()
+with torch.graph_scope():
+    print(model(x).tolist())
+```
+
+SGD only updates its selected persistent leaves and retains their gradients
+until zero_grad; the existing legacy sgd_step retains its prior clear-on-step
+semantics. Steps are atomic on overflow. Scope exit is necessary before
+parameter updates. CI generates an independent CPU PyTorch 2.8.0 float64
+reference and evaluates every gradient, trained weight and prediction in
+Chromium with the same fixed inputs and initialization.
+
+The public-fixture worker (`practice-core.mjs`) reuses pinned Pyodide and
+verified NumPy assets and creates a fresh Rust graph for every example.
+The protocol bounds source size, case count, JSON depth/size, result payloads,
+stdout/stderr and validates output values. The receiver reconstructs results
+rather than reflecting arbitrary worker messages. The dedicated runner must
+be served from a credential-free static origin (never the application
+origin), with an allowlisted parent, independent Worker deadline, strict
+CSP, no application credentials and restricted permissions. Never send
+private fixtures or authentication tokens to the runtime. No native OS or
+server compute required for public practice. Local verdicts are self-assessed,
+not official scores; this is not a sandbox certification or a hard browser
+memory quota, and hostile scripts remain a browser/platform threat.

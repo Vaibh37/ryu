@@ -27,8 +27,8 @@ export async function selectWasm(fetchBytes) {
   return {bytes:await fetchBytes("./ryu_web_core.wasm"), backend:"scalar"};
 }
 export async function createEngine(bytes) {
-  const {instance} = await WebAssembly.instantiate(bytes, {});
-  const w = instance.exports;
+  const instantiated = await WebAssembly.instantiate(bytes, {});
+  const w = (instantiated.instance ?? instantiated).exports;
   const fail = () => {
     const n = w.ryu_last_error();
     if (n !== 0) throw new Error(ERRORS[n] ?? "Ryū core error");
@@ -43,6 +43,14 @@ export async function createEngine(bytes) {
     const ptr = check(w.ryu_data(id));
     if (!ptr) throw new Error("Missing tensor data");
     return new Float64Array(w.memory.buffer, ptr, n);
+  };
+  const withHandles=(data,n,fn)=>{
+    if(!Number.isInteger(n)||n<1||n>256)throw new Error("Invalid parameter count");
+    return withF64Buffer(data,n,false,src=>{
+      const ptr=check(w.ryu_handle_input(n));
+      new Float64Array(w.memory.buffer,ptr,n).set(src);
+      return check(fn());
+    });
   };
   return Object.freeze({
     create(rank, d0, d1, requiresGrad, data) {
@@ -78,6 +86,8 @@ export async function createEngine(bytes) {
     begin_scope: () => check(w.ryu_begin_scope()),
     end_scope: token => check(w.ryu_end_scope(token)),
     sgd_step: lr => check(w.ryu_sgd_step(lr)),
+    selected_step: (data,n,lr) => withHandles(data,n,()=>w.ryu_selected_step(lr)),
+    selected_zero: (data,n) => withHandles(data,n,()=>w.ryu_selected_zero()),
     fit(id,steps,lr,chunk=-1) {
       if (!Number.isInteger(steps) || steps < 1 || steps > 10000 ||
           !Number.isFinite(lr) || lr <= 0 || !Number.isInteger(chunk) || chunk < -1 || chunk > 64) throw new Error("Invalid fit arguments");

@@ -9,7 +9,7 @@ fn parents(op: Op) -> [Option<usize>; 2] {
     match op {
         Op::Leaf => [None,None],
         Op::Add(a,b)|Op::Sub(a,b)|Op::Mul(a,b)|Op::Matmul(a,b)|Op::Mse(a,b)|Op::SigmoidMse(a,b) => [Some(a),Some(b)],
-        Op::Sum(a)|Op::Mean(a)|Op::Relu(a)|Op::Sigmoid(a) => [Some(a),None],
+        Op::Sum(a)|Op::Mean(a)|Op::Relu(a)|Op::Sigmoid(a)|Op::Transpose(a)|Op::Tanh(a) => [Some(a),None],
     }
 }
 
@@ -49,6 +49,8 @@ fn evaluate(nodes:&mut [Node], id:usize,scratch:&mut MatrixScratch) -> Result<()
         }
         Op::Mse(a,b)=>out[0]=loss::forward::<false>(&prev[a],&prev[b])?,
         Op::SigmoidMse(a,b)=>out[0]=loss::forward::<true>(&prev[a],&prev[b])?,
+        Op::Transpose(a)=>transpose_into(&prev[a].data,out,prev[a].shape.d0,prev[a].shape.d1),
+        Op::Tanh(a)=>for (v,&x) in out.iter_mut().zip(&prev[a].data){*v=x.tanh();},
         Op::Sum(a)=>out[0]=prev[a].data.iter().sum(),
         Op::Mean(a)=>out[0]=prev[a].data.iter().sum::<f64>()/prev[a].data.len() as f64,
         Op::Relu(a)=>for (v,&x) in out.iter_mut().zip(&prev[a].data){*v=x.max(0.);},
@@ -260,6 +262,14 @@ impl Plan {
                     if let Some(da)=prev[a].as_mut(){
                         let v=if matches!(n.op,Op::Mean(..)){g[0]/da.len() as f64}else{g[0]};
                         for d in da{*d+=v;}
+                    }
+                }
+                Op::Transpose(a)=>{
+                    if let Some(da)=prev[a].as_mut(){let src=&self.nodes[a];transpose_grad(g,da,src.shape.d0,src.shape.d1);}
+                }
+                Op::Tanh(a)=>{
+                    if let Some(da)=prev[a].as_mut(){
+                        for ((d,&v),&y) in da.iter_mut().zip(g).zip(&n.data){*d+=v*(1.-y*y);}
                     }
                 }
                 Op::Relu(a)=>{

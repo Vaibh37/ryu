@@ -94,6 +94,17 @@ impl MatrixScratch{
 // Four-row microtile: reuse each B row for four output rows. The inner
 // contiguous operations can auto-vectorize on SIMD128; accumulation order
 // within each output element remains unchanged.
+fn transpose_into(data:&[f64],out:&mut[f64],rows:usize,cols:usize){
+    for (r,row) in data.chunks_exact(cols).enumerate(){
+        for (c,&v) in row.iter().enumerate(){out[c*rows+r]=v;}
+    }
+}
+fn transpose_grad(g:&[f64],dst:&mut[f64],rows:usize,cols:usize){
+    for (r,row) in dst.chunks_exact_mut(cols).enumerate(){
+        for (c,v) in row.iter_mut().enumerate(){*v+=g[c*rows+r];}
+    }
+}
+
 fn matmul_into(a:&[f64],b:&[f64],out:&mut [f64],m:usize,k:usize,n:usize,_scratch:&mut MatrixScratch) {
     out.fill(0.);
     #[cfg(all(target_arch="wasm32",target_feature="simd128",not(feature="legacy-matrix")))]
@@ -167,7 +178,7 @@ fn matmul_grad_a(b:&[f64],g:&[f64],da:&mut[f64],_m:usize,k:usize,n:usize,_scratc
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Error { Handle = 1, Shape = 2, Limit = 3, NonFinite = 4, NoGrad = 5, Opcode = 6, Input = 7, Scope = 8, Optimizer = 9, Plan = 10, Busy = 11 }
 #[derive(Clone, Copy, Debug)]
-enum Op { Leaf, Add(usize,usize), Sub(usize,usize), Mul(usize,usize), Matmul(usize,usize), Mse(usize,usize), SigmoidMse(usize,usize), Sum(usize), Mean(usize), Relu(usize), Sigmoid(usize) }
+enum Op { Leaf, Add(usize,usize), Sub(usize,usize), Mul(usize,usize), Matmul(usize,usize), Mse(usize,usize), SigmoidMse(usize,usize), Sum(usize), Mean(usize), Relu(usize), Sigmoid(usize), Transpose(usize), Tanh(usize) }
 #[derive(Clone)]
 struct Node { handle: u32, shape: Shape, data: Vec<f64>, requires_grad: bool, op: Op, grad: Option<Vec<f64>> }
 #[derive(Default)]
@@ -267,13 +278,19 @@ impl Engine {
         self.idle()?;
         let x = self.get(a)?;
         let req = x.requires_grad;
-        let shape = if code == 1 || code == 2 { Shape::scalar() } else { x.shape };
+        let shape = if code == 1 || code == 2 { Shape::scalar() }
+            else if code==5 {
+                if x.shape.rank!=2{return Err(Error::Shape);}
+                Shape::new(2,x.shape.d1,x.shape.d0)?
+            } else { x.shape };
         self.reserve(shape.len())?;
         let (data,op) = match code {
             1 => (vec![x.data.iter().sum()],Op::Sum(a)),
             2 => (vec![x.data.iter().sum::<f64>() / x.data.len() as f64],Op::Mean(a)),
             3 => (x.data.iter().map(|v| v.max(0.)).collect(),Op::Relu(a)),
             4 => (x.data.iter().map(|&v| if v >= 0. { 1. / (1. + (-v).exp()) } else { let y = v.exp(); y / (1. + y) }).collect(),Op::Sigmoid(a)),
+            5 => {let mut data=vec![0.;shape.len()];transpose_into(&x.data,&mut data,x.shape.d0,x.shape.d1);(data,Op::Transpose(a))},
+            6 => (x.data.iter().map(|v|v.tanh()).collect(),Op::Tanh(a)),
             _ => return Err(Error::Opcode),
         };
         self.append(shape,data,req,op)
@@ -330,6 +347,49 @@ impl Engine {
             }
         }
         Ok(updated)
+    }
+    // The selected optimizer is deliberately restricted to persistent leaves.
+    // Validate the complete handle set and arithmetic before mutating anything.
+    fn selected_leaves(&self,handles:&[f64])->Result<Vec<usize>,Error>{
+        self.idle()?;
+        if !self.scopes.is_empty()||self.nodes.iter().any(|n|!matches!(n.op,Op::Leaf)){
+            return Err(Error::Optimizer);
+        }
+        if handles.is_empty()||handles.len()>MAX_NODES{return Err(Error::Input);}
+        let mut ids=Vec::with_capacity(handles.len());
+        for &h in handles{
+            if !h.is_finite()||h.fract()!=0.||h<1.||h>i32::MAX as f64{return Err(Error::Handle);}
+            let id=self.resolve(h as u32)?;
+            if !self.nodes[id].requires_grad||ids.contains(&id){return Err(Error::Optimizer);}
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+    fn selected_step(&mut self,handles:&[f64],lr:f64)->Result<u32,Error>{
+        let ids=self.selected_leaves(handles)?;
+        if !lr.is_finite()||lr<=0.{return Err(Error::Input);}
+        for &id in &ids{
+            let node=&self.nodes[id];
+            if let Some(g)=&node.grad{
+                if !node.data.iter().zip(g).all(|(&v,&d)|(v-lr*d).is_finite()){return Err(Error::NonFinite);}
+            }
+        }
+        let mut updated=0;
+        for id in ids{
+            let node=&mut self.nodes[id];
+            if let Some(g)=&node.grad{
+                for (v,&d) in node.data.iter_mut().zip(g){*v-=lr*d;}
+                updated+=1;
+            }
+        }
+        // Unlike legacy sgd_step, retain gradients until explicit zero_grad.
+        Ok(updated)
+    }
+    fn selected_zero(&mut self,handles:&[f64])->Result<u32,Error>{
+        let ids=self.selected_leaves(handles)?;
+        let n=ids.len() as u32;
+        for id in ids{self.nodes[id].grad=None;}
+        Ok(n)
     }
     fn backward(&mut self, root: usize) -> Result<(), Error> {
         self.idle()?;
@@ -407,6 +467,20 @@ impl Engine {
                     if self.nodes[a].requires_grad{
                         let da=adjoints[a].get_or_insert_with(||vec![0.;len]);
                         for d in da{*d+=v;}
+                    }
+                }
+                Op::Transpose(a)=>{
+                    let src=&self.nodes[a];
+                    if src.requires_grad{
+                        let da=adjoints[a].get_or_insert_with(||vec![0.;src.data.len()]);
+                        transpose_grad(&g,da,src.shape.d0,src.shape.d1);
+                    }
+                }
+                Op::Tanh(a)=>{
+                    let src=&self.nodes[a];
+                    if src.requires_grad{
+                        let da=adjoints[a].get_or_insert_with(||vec![0.;src.data.len()]);
+                        for ((d,&v),&y) in da.iter_mut().zip(&g).zip(&node.data){*d+=v*(1.-y*y);}
                     }
                 }
                 Op::Relu(a) | Op::Sigmoid(a) => {
@@ -507,6 +581,22 @@ fn result<T>(r: Result<T,Error>, fallback: T) -> T {
 #[no_mangle] pub extern "C" fn ryu_begin_scope() -> u32 { ENGINE.with(|e|result(e.borrow_mut().begin_scope(),0)) }
 #[no_mangle] pub extern "C" fn ryu_end_scope(token:u32) -> u32 { ENGINE.with(|e|result(e.borrow_mut().end_scope(token).map(|()|1),0)) }
 #[no_mangle] pub extern "C" fn ryu_sgd_step(lr:f64) -> u32 { ENGINE.with(|e|result(e.borrow_mut().sgd_step(lr),0)) }
+#[no_mangle] pub extern "C" fn ryu_handle_input(n:u32)->usize{
+    ENGINE.with(|e|{let mut e=e.borrow_mut();
+        if let Err(err)=e.idle(){return result(Err(err),0);}
+        if n==0||n as usize>MAX_NODES{return result(Err(Error::Input),0);}
+        e.input=vec![0.;n as usize];result(Ok(e.input.as_mut_ptr() as usize),0)})
+}
+#[no_mangle] pub extern "C" fn ryu_selected_step(lr:f64)->u32{
+    ENGINE.with(|e|{let mut e=e.borrow_mut();
+        if let Err(err)=e.idle(){return result(Err(err),0);}
+        let handles=std::mem::take(&mut e.input);result(e.selected_step(&handles,lr),0)})
+}
+#[no_mangle] pub extern "C" fn ryu_selected_zero()->u32{
+    ENGINE.with(|e|{let mut e=e.borrow_mut();
+        if let Err(err)=e.idle(){return result(Err(err),0);}
+        let handles=std::mem::take(&mut e.input);result(e.selected_zero(&handles),0)})
+}
 #[no_mangle] pub extern "C" fn ryu_fit(root:u32,steps:u32,lr:f64) -> f64 {
     ENGINE.with(|e| {
         let mut e=e.borrow_mut();
@@ -665,5 +755,49 @@ mod tests {
         let y=e.binary(3,x,c).unwrap(); let z=e.binary(3,y,c).unwrap();
         assert_eq!(e.backward(z),Err(Error::NonFinite));
         assert!(e.nodes[x].grad.is_none());
+    }
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+    #[test]
+    fn transpose_and_tanh_backward_and_replay(){
+        let mut e=Engine::default();
+        let x=e.leaf(Shape::new(2,2,3).unwrap(),vec![-2.,-1.,0.,1.,2.,3.],true).unwrap();
+        let scope=e.begin_scope().unwrap();
+        let t=e.unary(5,x).unwrap();
+        assert_eq!(e.nodes[t].data,[-2.,1.,-1.,2.,0.,3.]);
+        let v=e.unary(6,t).unwrap();let loss=e.unary(2,v).unwrap();
+        let before=e.nodes[loss].data[0];
+        e.fit(loss,3,0.1).unwrap();
+        assert!(e.nodes[loss].data[0]<before);
+        e.backward(loss).unwrap();
+        let g=e.nodes[x].grad.as_ref().unwrap();
+        for (&d,&a) in g.iter().zip(&e.nodes[x].data){
+            assert!((d-(1.-a.tanh().powi(2))/6.).abs()<1e-15);
+        }
+        e.end_scope(scope).unwrap();
+    }
+    #[test]
+    fn selected_optimizer_is_atomic_and_keeps_other_grads(){
+        let mut e=Engine::default();
+        let a=e.leaf(Shape::scalar(),vec![2.],true).unwrap();
+        let b=e.leaf(Shape::scalar(),vec![3.],true).unwrap();
+        let ah=e.nodes[a].handle as f64;let bh=e.nodes[b].handle as f64;
+        let t=e.begin_scope().unwrap();
+        let product=e.binary(3,a,b).unwrap();
+        e.backward(product).unwrap();
+        assert_eq!(e.selected_step(&[ah],0.1),Err(Error::Optimizer));
+        e.end_scope(t).unwrap();
+        assert_eq!(e.selected_step(&[ah,ah],0.1),Err(Error::Optimizer));
+        assert_eq!(e.selected_step(&[ah,bh],f64::MAX),Err(Error::NonFinite));
+        assert_eq!(e.nodes[a].data,[2.]);assert_eq!(e.nodes[b].data,[3.]);
+        assert_eq!(e.selected_step(&[ah],0.1),Ok(1));
+        assert_eq!(e.nodes[a].data,[1.7]);assert_eq!(e.nodes[b].data,[3.]);
+        assert_eq!(e.nodes[a].grad.as_deref(),Some(&[3.][..]));
+        assert_eq!(e.selected_zero(&[ah]),Ok(1));
+        assert!(e.nodes[a].grad.is_none());
+        assert_eq!(e.nodes[b].grad.as_deref(),Some(&[2.][..]));
     }
 }
