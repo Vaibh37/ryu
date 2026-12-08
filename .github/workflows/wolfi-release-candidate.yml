@@ -1,7 +1,7 @@
 name: Wolfi release candidate scan and disposable Linux validation
 on:
   push:
-    branches: [security/wolfi-candidate]
+    branches: [security/wolfi-candidate, security/release-gates]
   workflow_dispatch:
 permissions:
   contents: read
