@@ -1,0 +1,265 @@
+# Experimental ARM64 rehearsal based on the verified x86 workflow at a38dbe2.
+# No hosting, deployment, or change to the x86-only production host gate.
+name: ARM64 Wolfi staging rehearsal (not release approval)
+on:
+  push:
+    branches: [security/arm64-staging-rehearsal]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: arm64-staging-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  arm64-staging:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify scanner and build Wolfi Python 3.11 candidates
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          mkdir -p "$RUNNER_TEMP/trivy" "$RUNNER_TEMP/image-audit"
+          cd "$RUNNER_TEMP/trivy"
+          base=https://github.com/aquasecurity/trivy/releases/download/v0.77.0
+          curl --fail --location --silent --show-error --retry 3 "$base/trivy_0.77.0_checksums.txt" -o checksums.txt
+          echo '8bae635124385ea8e63dfbf5308ea30df8de6326a01be38368360b67de65977a  checksums.txt' | sha256sum -c -
+          archive=trivy_0.77.0_Linux-ARM64.tar.gz
+          curl --fail --location --silent --show-error --retry 3 "$base/$archive" -o "$archive"
+          awk -v f="$archive" '$2==f || $2=="*"f {print; found++} END {if(found!=1)exit 1}' checksums.txt | sha256sum -c -
+          tar -xzf "$archive" trivy
+          ./trivy --version
+          cd "$GITHUB_WORKSPACE"
+          base_image=cgr.dev/chainguard/wolfi-base:latest
+          docker pull "$base_image"
+          base_digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$base_image")"
+          test -n "$base_digest"
+          for lane in python numpy ml; do
+            docker build --build-arg BASE="$base_digest" --build-arg RYU_LANE="$lane" -f runtimes/wolfi/Dockerfile -t "ryu-wolfi-$lane" runtimes/wolfi
+          done
+          for image in "$base_image" ryu-wolfi-python ryu-wolfi-numpy ryu-wolfi-ml; do
+            test "$(docker image inspect --format '{{.Architecture}}' "$image")" = arm64
+          done
+          docker run --rm --network none --read-only ryu-wolfi-python python -I -B -c 'import ssl; assert sum(range(10)) == 45'
+          docker run --rm --network none --read-only ryu-wolfi-numpy python -I -B -c 'import numpy as n; assert float(n.dot([1,2],[3,4])) == 11'
+          docker run --rm --network none --read-only ryu-wolfi-ml python -I -B -c 'import torch; x=torch.tensor([1.,2.],requires_grad=True); (x*x).sum().backward(); assert x.grad.tolist() == [2.,4.]'
+          docker image inspect "$base_image" ryu-wolfi-python ryu-wolfi-numpy ryu-wolfi-ml \
+            --format '{{json .}}' | jq -s 'map({Id,RepoTags,RepoDigests,Architecture,Os})' >"$RUNNER_TEMP/image-audit/images.json"
+      - name: Record complete vulnerability evidence and SBOMs; block high and critical findings
+        run: |
+          set -euo pipefail
+          trivy="$RUNNER_TEMP/trivy/trivy"
+          out="$RUNNER_TEMP/image-audit"
+          violations=0
+          for lane in python numpy ml; do
+            image="ryu-wolfi-$lane"
+            "$trivy" image --image-src docker --scanners vuln --list-all-pkgs --format json --exit-code 0 \
+              --timeout 10m --output "$out/$lane-vulnerabilities.json" "$image"
+            jq -e '(.Metadata.OS.Family == "wolfi") and any(.Results[]; .Class == "os-pkgs" and .Type == "wolfi" and ((.Packages // []) | length > 0))' "$out/$lane-vulnerabilities.json"
+            # The bare Python lane uses APK packages. Both ML lanes must
+            # also have a detected wheel inventory, not just an OS scan.
+            if [ "$lane" != python ]; then
+              jq -e 'any(.Results[]; .Class == "lang-pkgs" and .Type == "python-pkg" and ((.Packages // []) | any(.Name == "numpy")))' "$out/$lane-vulnerabilities.json"
+            fi
+            if [ "$lane" = ml ]; then
+              jq -e 'any(.Results[]; .Class == "lang-pkgs" and .Type == "python-pkg" and ((.Packages // []) | any(.Name == "torch")))' "$out/$lane-vulnerabilities.json"
+            fi
+            "$trivy" image --image-src docker --format cyclonedx --timeout 10m \
+              --output "$out/$lane-sbom.cdx.json" "$image"
+            high="$(jq '[.Results[] | .Vulnerabilities[]? | select(.Severity == "HIGH" or .Severity == "CRITICAL")] | length' "$out/$lane-vulnerabilities.json")"
+            echo "RYU_IMAGE_AUDIT $lane high_or_critical=$high"
+            jq '[.Results[] | .Vulnerabilities[]? | select(.Severity == "HIGH" or .Severity == "CRITICAL") | {VulnerabilityID,PkgName,InstalledVersion,FixedVersion,Severity}]' "$out/$lane-vulnerabilities.json"
+            if [ "$high" -ne 0 ]; then violations=1; fi
+          done
+          test "$violations" = 0
+      - name: Check broker permit handoff regression
+        run: python3 -B scripts/test_checkpoint_permit.py
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Native Rust checks and release build
+        run: |
+          set -euo pipefail
+          rustc -vV
+          cargo test --locked
+          cargo build --locked --release
+      - name: Install pinned gVisor and verify ARM64 CI-only preflight
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          url="https://storage.googleapis.com/gvisor/releases/release/20261123.2/$(uname -m)"
+          curl --fail --location --retry 3 --silent --show-error "$url/gvisor.tar.zstd" -o gvisor.tar.zstd
+          curl --fail --location --retry 3 --silent --show-error "$url/gvisor.tar.zstd.sha512" -o gvisor.tar.zstd.sha512
+          sha512sum -c gvisor.tar.zstd.sha512
+          sudo tar --zstd -xf gvisor.tar.zstd -C /usr/local/bin
+          sudo /usr/local/bin/runsc install
+          sudo systemctl restart docker
+          # The reviewed host preflight MUST still reject ARM64. We only
+          # exercise synthetic CI fixtures if architecture is the sole failure.
+          status=0
+          python3 "$GITHUB_WORKSPACE/scripts/check_target_host.py" > "$RUNNER_TEMP/host-preflight.json" || status=$?
+          cat "$RUNNER_TEMP/host-preflight.json"
+          test "$status" -eq 1
+          jq -e '(.architecture == "aarch64") and (.preflight_pass == false) and ((.checks | to_entries | map(select(.value != true) | .key)) == ["matched_ci_architecture"])' "$RUNNER_TEMP/host-preflight.json"
+          echo 'ARM64_STAGING_ONLY: release host remains rejected; all other CI checks passed'
+          docker run --pull never --rm --runtime=runsc --network none ryu-wolfi-python python -c 'print(42)'
+      - name: Test gVisor isolation, exclusive startup and real crash recovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          export RYU_SANDBOX_RUNTIME=runsc RYU_DOCKER_CONTROL=api
+          export RYU_MULTI_PYTHON_IMAGE="$(docker image inspect --format '{{.Id}}' ryu-wolfi-python)"
+          export RYU_MULTI_ML_IMAGE="$(docker image inspect --format '{{.Id}}' ryu-wolfi-ml)"
+          export RYU_MULTI_NUMPY_IMAGE="$(docker image inspect --format '{{.Id}}' ryu-wolfi-numpy)"
+          export RYU_IMAGE="$RYU_MULTI_PYTHON_IMAGE"
+          export RYU_API_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+          echo "::add-mask::$RYU_API_TOKEN"
+          export RYU_BIND=127.0.0.1:8090 RYU_PROFILE=multi RYU_WORKERS=2 RYU_QUEUE=16
+          export RYU_MULTI_PYTHON_POOL=2 RYU_MULTI_NUMPY_POOL=2 RYU_MULTI_TORCH_POOL=2
+          cargo test --locked --test docker_execution -- --ignored --test-threads=1
+          cargo test --locked --test multi_runtime -- --ignored --test-threads=1
+          python3 scripts/test_startup_guard.py
+          python3 scripts/test_crash_recovery.py
+          target/release/ryu serve >"$RUNNER_TEMP/ryu-security.log" 2>&1 &
+          pid=$!
+          stop() {
+            if kill -0 "$pid" 2>/dev/null; then kill -TERM "$pid"; fi
+            wait "$pid"
+          }
+          trap 'stop || true' EXIT
+          ready=0
+          for _ in $(seq 1 120); do
+            kill -0 "$pid" 2>/dev/null || exit 1
+            if PYTHONPATH=scripts python3 -c 'from http_client import request_json; assert request_json("http://127.0.0.1:8090/health",timeout=10)["status"]=="ok"' >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+          test "$ready" = 1
+          # Let the shared health budget refill after the readiness probe.
+          sleep 1
+          python3 scripts/security_smoke.py --expect-runtime runsc
+          stop
+          trap - EXIT
+      - name: Verify no managed execution containers remain
+        if: always()
+        run: |
+          docker ps -a --filter label=ryu.managed=true
+          test -z "$(docker ps -aq --filter label=ryu.managed=true)"
+      - name: Prepare trusted immutable CPU ML image
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Use the already-scanned immutable candidate, never rebuild.
+          docker tag ryu-wolfi-ml ryu-checkpoint-test
+          image="$(docker image inspect --format '{{.Id}}' ryu-checkpoint-test)"
+          echo "APPROVED_IMAGE $image"
+          cid="$(docker create "$image")"
+          trap 'docker rm "$cid" >/dev/null' EXIT
+          mkdir -p "$RUNNER_TEMP/checkpoint-rootfs"
+          docker export "$cid" | sudo tar --same-owner --same-permissions -xf - -C "$RUNNER_TEMP/checkpoint-rootfs"
+      - name: Measure fresh launch vs fresh snapshot restore
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/ckpt-probe.XXXXXXXX")"
+          sudo chown root:root "$work"
+          cleanup() {
+            sudo rm -rf --one-file-system -- "$work"
+            test ! -e "$work"
+          }
+          trap cleanup EXIT
+          sudo unshare --mount --propagation private python3 scripts/benchmark_checkpoint_prototype.py --workspace "$work" --rootfs "$RUNNER_TEMP/checkpoint-rootfs" --output "$RUNNER_TEMP/checkpoint-result.json" --pairs 8
+          cleanup
+          trap - EXIT
+          echo CHECKPOINT_HOST_CLEANUP_OK
+      - name: Validate real framed job dispatch and isolation
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/ckpt-dispatch.XXXXXXXX")"
+          sudo chown root:root "$work"
+          cleanup() {
+            sudo rm -rf --one-file-system -- "$work"
+            test ! -e "$work"
+          }
+          trap cleanup EXIT
+          sudo unshare --mount --propagation private python3 scripts/test_checkpoint_dispatch.py --workspace "$work" --rootfs "$RUNNER_TEMP/checkpoint-rootfs"
+          cleanup
+          trap - EXIT
+          echo DISPATCH_HOST_CLEANUP_OK
+      - name: Stress test the Rust API with a restricted privileged launcher
+        shell: bash
+        run: |
+          set -euo pipefail
+          state="$(sudo mktemp -d /var/lib/ryu-ckpt.XXXXXXXX)"
+          sudo chmod 0711 "$state"
+          sudo install -d -m0700 "$state/private"
+          sudo mv "$RUNNER_TEMP/checkpoint-rootfs" "$state/private/rootfs"
+          sudo chown root:root "$state/private/rootfs"
+          sudo chmod 0755 "$state/private/rootfs"
+          sudo install -m0755 scripts/checkpoint_launcher.py "$state/private/launcher.py"
+          # The verified release has sibling gvisor-bin sidecars. Keep the
+          # whole release together and accessible even after runsc drops uid.
+          sudo tar --zstd -xf "$RUNNER_TEMP/gvisor.tar.zstd" -C "$state"
+          sudo chown root:root "$state/runsc"
+          sudo chmod 0755 "$state/runsc"
+          sudo chown -R root:root "$state/gvisor-bin"
+          sudo chmod -R a+rX,go-w "$state/gvisor-bin"
+          image="$(docker image inspect --format '{{.Id}}' ryu-checkpoint-test)"
+          broker= api=
+          stop_broker() {
+            if sudo test -f "$state/private/launcher.pid"; then
+              sudo kill -TERM "$(sudo cat "$state/private/launcher.pid")"
+            else
+              sudo kill -TERM "$broker"
+            fi
+            wait "$broker"
+          }
+          cleanup() {
+            set +e
+            if [ -n "$api" ]; then kill -INT "$api" 2>/dev/null; wait "$api"; fi
+            if [ -n "$broker" ]; then stop_broker 2>/dev/null; fi
+            cat "$RUNNER_TEMP/ryu-checkpoint-broker.log" 2>/dev/null
+            cat "$RUNNER_TEMP/ryu-checkpoint-api.log" 2>/dev/null
+            sudo rm -rf --one-file-system -- "$state"
+          }
+          trap cleanup EXIT
+          sudo unshare --mount --propagation private /usr/bin/python3 -I -B "$state/private/launcher.py" --state "$state" --image-id "$image" --client-uid "$(id -u)" --client-gid "$(id -g)" --workers 2 >"$RUNNER_TEMP/ryu-checkpoint-broker.log" 2>&1 &
+          broker=$!
+          for _ in $(seq 1 100); do
+            kill -0 "$broker" || exit 1
+            if test -S "$state/launcher.sock"; then break; fi
+            sleep .2
+          done
+          test -S "$state/launcher.sock"
+          export RYU_API_TOKEN="$(python3 -c 'import secrets;print(secrets.token_hex(32))')"
+          echo "::add-mask::$RYU_API_TOKEN"
+          export RYU_BIND=127.0.0.1:18090 RYU_WORKERS=2 RYU_QUEUE=16 RYU_CHECKPOINT_SOCKET="$state/launcher.sock"
+          target/release/ryu serve-checkpoint >"$RUNNER_TEMP/ryu-checkpoint-api.log" 2>&1 &
+          api=$!
+          for _ in $(seq 1 60); do
+            kill -0 "$api" || exit 1
+            if curl -fsS -H "Authorization: Bearer $RYU_API_TOKEN" "http://127.0.0.1:18090/health" >/dev/null; then break; fi
+            sleep .2
+          done
+          python3 scripts/test_checkpoint_http.py
+          kill -INT "$api"
+          wait "$api"
+          api=
+          stop_broker
+          broker=
+          grep CHECKPOINT_LAUNCHER_CLEANUP_OK "$RUNNER_TEMP/ryu-checkpoint-broker.log"
+          sudo rm -rf --one-file-system -- "$state"
+          test ! -e "$state"
+          trap - EXIT
+          echo CHECKPOINT_HTTP_HOST_CLEANUP_OK
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: arm64-staging-evidence-NOT-release-approval
+          path: |
+            ${{ runner.temp }}/image-audit
+            ${{ runner.temp }}/host-preflight.json
+            ${{ runner.temp }}/checkpoint-result.json
