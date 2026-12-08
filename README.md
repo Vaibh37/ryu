@@ -74,9 +74,9 @@ container mode. Evaluate on a dedicated Linux VM when testing untrusted code.
 
 ```sh
 docker pull python:3.11-slim
-cargo fmt
-cargo test --all-targets
-cargo test --test docker_execution -- --ignored --test-threads=1
+cargo fmt --all -- --check
+cargo test --all-targets --locked
+cargo test --locked --test docker_execution -- --ignored --test-threads=1
 python scripts/local_token.py
 ```
 
