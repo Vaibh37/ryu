@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ryū Web — Experimental lab</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <main>
+    <header><div class="eyebrow">RYŪ / WEB LAB <span>EXPERIMENTAL 0.7</span></div>
+      <h1>Run ML in your browser.</h1>
+      <p>Python + NumPy · Rust / WebAssembly autograd. No server compute, no installation. Not a production judge.</p>
+    </header>
+    <div class="toolbar">
+      <label for="example">Example</label>
+      <select id="example"><option value="grad">Tensor gradients</option><option value="matmul">Matrix regression</option><option value="train">Train XOR (compiled)</option><option value="deep">Train deep network (compiled)</option><option value="train_eager">Train XOR (eager)</option><option value="numpy">NumPy</option><option value="python">Python</option></select>
+      <label for="runtime">Runtime</label><select id="runtime"><option value="light">Python + Ryū (light)</option><option value="full">Python + NumPy + Ryū</option></select>
+      <button id="run">Run locally</button><button id="stop" disabled>Stop</button>
+    </div>
+    <div class="panels">
+      <section><h2>Python editor</h2><textarea id="code" aria-label="Python code" spellcheck="false"></textarea></section>
+      <section><h2>Output <span id="state" data-state="idle">Ready</span></h2><pre id="output" aria-live="polite">Choose an example and run it.</pre><p id="timing"></p></section>
+    </div>
+    <footer>Ryū Web's <code>ryu_torch</code> is a deliberately limited educational API, not an official PyTorch port. Local practice results are self-assessed; no trusted grading. Light mode skips NumPy; choose the full runtime for NumPy arrays and <code>.numpy()</code>.</footer>
+  </main>
+  <script type="module" src="./app.mjs"></script>
+</body>
+</html>
