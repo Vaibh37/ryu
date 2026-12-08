@@ -1,7 +1,7 @@
 name: Release supply-chain audit
 on:
   push:
-    branches: [security/release-gates]
+    branches: [security/release-gates, perf/checkpoint-prototype]
   workflow_dispatch:
 permissions:
   contents: read

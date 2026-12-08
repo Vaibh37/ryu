@@ -1,7 +1,7 @@
 name: Wolfi release candidate scan and disposable Linux validation
 on:
   push:
-    branches: [security/wolfi-candidate, security/release-gates]
+    branches: [security/wolfi-candidate, security/release-gates, perf/checkpoint-prototype]
   workflow_dispatch:
 permissions:
   contents: read
@@ -57,6 +57,9 @@ jobs:
             # also have a detected wheel inventory, not just an OS scan.
             if [ "$lane" != python ]; then
               jq -e 'any(.Results[]; .Class == "lang-pkgs" and .Type == "python-pkg" and ((.Packages // []) | any(.Name == "numpy")))' "$out/$lane-vulnerabilities.json"
+            fi
+            if [ "$lane" = ml ]; then
+              jq -e 'any(.Results[]; .Class == "lang-pkgs" and .Type == "python-pkg" and ((.Packages // []) | any(.Name == "torch")))' "$out/$lane-vulnerabilities.json"
             fi
             "$trivy" image --image-src docker --format cyclonedx --timeout 10m \
               --output "$out/$lane-sbom.cdx.json" "$image"
